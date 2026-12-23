@@ -1,0 +1,35 @@
+{
+  "name": "@flowleap/relay",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Holds encrypted client forms and encrypted answers between the server of a firm and the browser of a person.",
+  "type": "module",
+  "engines": {
+    "node": "^22.18.0 || >=24.0.0"
+  },
+  "exports": {
+    "./crypto": {
+      "types": "./dist/crypto/index.d.ts",
+      "default": "./dist/crypto/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "start": "node src/main.ts",
+    "credential": "node src/cli.ts",
+    "prepare": "tsc -p tsconfig.build.json",
+    "format": "biome format --write",
+    "types": "tsc -p tsconfig.json && tsc -p tsconfig.browser.json",
+    "test": "node scripts/test.ts",
+    "check": "biome format && npm run types && npm test",
+    "measure": "node scripts/measure.ts"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.8",
+    "@types/node": "22.20.5",
+    "playwright": "1.65.1",
+    "typescript": "7.0.2"
+  }
+}
