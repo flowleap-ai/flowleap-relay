@@ -4,11 +4,11 @@ import { readdirSync, writeFileSync } from "node:fs"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
-import { digest, fromBase64url, linkToken } from "../src/crypto/index.ts"
+import { fromBase64url, linkToken } from "../src/crypto/index.ts"
 import { DEFAULT_LIMITS } from "../src/limits.ts"
 import { startRelay } from "../src/server.ts"
 import { Store } from "../src/store.ts"
-import { DAY, holds, Person, type TestRelay, testRelay, wholeStore } from "./support/relay.ts"
+import { confirm, DAY, holds, Person, type TestRelay, testRelay, wholeStore } from "./support/relay.ts"
 
 const WORDS = {
   question: "MARKED-QUESTION-keep-claims-one-to-five",
@@ -78,6 +78,14 @@ test("the relay cannot read: no marked word is in the database, its side files, 
 })
 
 const files = (relay: TestRelay) => readdirSync(join(relay.data, "files"))
+/** The files of one form that are no form and no answer. */
+const uploads = (relay: TestRelay) => {
+  const db = new DatabaseSync(join(relay.data, "relay.db"))
+  const rows = db.prepare("SELECT stored_as FROM files WHERE id NOT IN ('form', 'answer')").all()
+  db.close()
+  for (const row of rows) assert.ok(files(relay).includes(String(row.stored_as)))
+  return rows.length
+}
 
 test("after the confirmation the form, the answer, the files and the notices that nobody needs are gone from the disk", async (t) => {
   const relay = await testRelay(t)
@@ -91,7 +99,7 @@ test("after the confirmation the form, the answer, the files and the notices tha
   }
   const before = wholeStore(relay.data)
   for (const [what, value] of Object.entries(values)) assert.ok(holds(before, value), `${what} is there before`)
-  await firm.call("POST", `/forms/${sent.formId}/confirm`, { digest: await digest(values.answer) })
+  await confirm(firm, sent)
   const after = wholeStore(relay.data)
   for (const [what, value] of Object.entries(values)) assert.ok(!holds(after, value), what)
   assert.deepEqual(files(relay), [])
@@ -103,11 +111,13 @@ test("after a withdrawal the bytes of the link or of the form are gone from the 
   const sent = await firm.send()
   const [first, second] = sent.links as [(typeof sent.links)[0], (typeof sent.links)[0]]
   await new Person(relay.url, sent, 0).upload("of the first link")
+  assert.equal(files(relay).length, 2)
   await firm.call("DELETE", `/forms/${sent.formId}/links/${first.id}`)
   const afterLink = wholeStore(relay.data)
   assert.ok(!holds(afterLink, first.key), "the key of the withdrawn link")
+  assert.ok(!holds(afterLink, first.notice), "it can never answer, so nobody needs its notice")
   assert.ok(holds(afterLink, second.key) && holds(afterLink, sent.form), "the other link still works")
-  assert.deepEqual(files(relay), [])
+  assert.equal(files(relay).length, 1, "the form")
   await new Person(relay.url, sent, 1).upload("of the second link")
   await firm.call("DELETE", `/forms/${sent.formId}`)
   const afterForm = wholeStore(relay.data)
@@ -127,7 +137,7 @@ test("7 days after the end each trace of a form is gone, also an answer that nob
   const after = wholeStore(relay.data)
   for (const value of [sent.form, fromBase64url(answer.answer), sent.links[1]!.key, sent.links[0]!.notice]) assert.ok(!holds(after, value))
   assert.ok(!after.includes(sent.links[1]!.id), "an id")
-  assert.deepEqual(files(relay), [])
+  assert.equal(files(relay).length, 1, "the form that did not end")
   assert.deepEqual(await firm.events(), [{ type: "expired", formId: sent.formId, linkId: sent.links[0]!.id }], "the firm hears of the loss")
   assert.equal((await new Person(relay.url, sent, 0).call("GET", "")).status, 404)
   assert.equal((await firm.call("GET", `/forms/${sent.formId}/answer`)).status, 404)
@@ -141,8 +151,7 @@ test("only a lost answer gives the event expired, for 90 days, and the log count
   const firm = relay.firm()
   const [quiet, confirmed, lost] = [await firm.send(), await firm.send(), await firm.send()]
   for (const sent of [confirmed, lost]) await new Person(relay.url, sent, 0).answer({ q1: "a" })
-  const { body } = await firm.call("GET", `/forms/${confirmed.formId}/answer`)
-  await firm.call("POST", `/forms/${confirmed.formId}/confirm`, { digest: await digest(fromBase64url(body.answer)) })
+  await confirm(firm, confirmed)
   relay.clock.now += 37 * DAY
   t.mock.timers.tick(60_000)
   assert.ok(!holds(wholeStore(relay.data), quiet.form), "the relay deletes by itself while it runs")
@@ -162,6 +171,48 @@ test("only a lost answer gives the event expired, for 90 days, and the log count
   relay.store.sweep()
   assert.deepEqual(await firm.events(), [])
   assert.ok(!wholeStore(relay.data).includes(lost.formId))
+})
+
+test("a form id that is used again, by any firm, does not take the event expired with it", async (t) => {
+  const relay = await testRelay(t)
+  const [firm, other] = [relay.firm(), relay.firm()]
+  const sent = await firm.send()
+  await new Person(relay.url, sent, 0).answer({ q1: "a" })
+  relay.clock.now += 37 * DAY
+  relay.store.sweep()
+  const lost = [{ type: "expired", formId: sent.formId, linkId: sent.links[0]!.id }]
+  for (const next of [other, firm]) {
+    const again = { ...sent, post: { ...sent.post, endsAt: new Date(relay.clock.now + DAY).toISOString() } }
+    assert.equal((await next.call("PUT", `/forms/${sent.formId}`, again.post)).status, 201)
+    await new Person(relay.url, again, 0).call("GET", "")
+    relay.clock.now += 8 * DAY
+    relay.store.sweep()
+    assert.deepEqual(await firm.events(), lost)
+    assert.deepEqual(await other.events(), [], "the events of the deleted form")
+  }
+  relay.clock.now += 74 * DAY - 1
+  relay.store.sweep()
+  assert.deepEqual(await firm.events(), lost, "90 days")
+  relay.clock.now += 1
+  relay.store.sweep()
+  assert.deepEqual(await firm.events(), [])
+})
+
+test("the guard of the clock starts at one hour, and a clock that goes back is no jump ahead", async (t) => {
+  const HOUR = 3_600_000
+  const relay = await testRelay(t)
+  const jump = (by: number) => {
+    relay.clock.now += by
+    relay.clock.jumped += by
+    return relay.store.sweep().clockJumped
+  }
+  assert.equal(jump(HOUR), false)
+  assert.equal(jump(HOUR + 1), true)
+  assert.equal(jump(0), false)
+  assert.equal(jump(-400 * DAY), false)
+  assert.equal(jump(400 * DAY), true, "the way back is a jump ahead")
+  relay.clock.now += 400 * DAY
+  assert.equal(relay.store.sweep().clockJumped, false, "time that really passed")
 })
 
 test("a clock that jumps ahead deletes nothing in that sweep", async (t) => {
@@ -204,16 +255,14 @@ test("a confirmation that the database could not store deletes no file", async (
   const anna = new Person(relay.url, sent, 0)
   const { entry } = await anna.upload("x")
   await anna.answer({}, [entry])
-  const { body } = await firm.call("GET", `/forms/${sent.formId}/answer`)
-  const confirm = async () => firm.call("POST", `/forms/${sent.formId}/confirm`, { digest: await digest(fromBase64url(body.answer)) })
   // Another program that reads the database holds back the commit.
   const reader = new DatabaseSync(join(relay.data, "relay.db"))
   reader.exec("BEGIN")
   reader.prepare("SELECT * FROM forms").all()
-  assert.equal((await confirm()).status, 500)
+  assert.equal((await confirm(firm, sent)).status, 500)
   reader.close()
   assert.equal((await firm.file(sent.formId, entry.id)).status, 200)
-  assert.equal((await confirm()).status, 200)
+  assert.equal((await confirm(firm, sent)).status, 200)
 })
 
 test("a full disk has its own word in the log and its own answer", async (t) => {
@@ -238,18 +287,18 @@ test("an upload that no answer took is deleted: with the answer, and after a day
   relay.clock.now += DAY - 1
   const used = await anna.upload("used")
   relay.store.sweep()
-  assert.equal(files(relay).length, 2)
+  assert.equal(uploads(relay), 2)
   relay.clock.now += 1
   relay.store.sweep()
-  assert.equal(files(relay).length, 1, "the one of the day before")
+  assert.equal(uploads(relay), 1, "the one of the day before")
   await anna.upload("not named")
   await tom.upload("of the other link")
-  assert.equal(files(relay).length, 3)
+  assert.equal(uploads(relay), 3)
   await anna.answer({}, [used.entry])
-  assert.equal(files(relay).length, 1)
+  assert.equal(uploads(relay), 1)
   relay.clock.now += 5 * DAY
   relay.store.sweep()
-  assert.equal(files(relay).length, 1, "a file of an answer stays until the firm confirms")
+  assert.equal(uploads(relay), 1, "a file of an answer stays until the firm confirms")
   assert.equal((await firm.file(sent.formId, used.entry.id)).status, 200)
 })
 
@@ -261,7 +310,7 @@ test("the end of a credential deletes its forms and keeps those of the other fir
   relay.store.endCredential(firm.credential.split(".")[1]!)
   const store = wholeStore(relay.data)
   assert.ok(!holds(store, sent.form) && holds(store, kept.form))
-  assert.deepEqual(files(relay), [])
+  assert.equal(files(relay).length, 1, "the form of the other firm")
 })
 
 test("the start deletes what a crash left, and says how many", async (t) => {

@@ -34,6 +34,10 @@ export type Answer = { values: Record<string, unknown>; files: FileEntry[] }
 /** The part of one recipient. The firm keeps `secret` (it is in the address of the link) and posts the other fields to the relay. */
 export type SealedLink = { id: Id; secret: string; key: Bytes; notice: Bytes }
 
+/** Refuse before the seal what the other side would refuse after it opens. JSON drops some values, so the check reads what JSON keeps. */
+const packChecked = <T>(check: (value: unknown) => T, value: T, block: number): Bytes =>
+  pack(check(JSON.parse(JSON.stringify(value ?? null))), block)
+
 const random = (bytes: number) => crypto.getRandomValues(new Uint8Array(bytes))
 
 /** A new random id of 128 bits, for a form or a file. */
@@ -78,7 +82,7 @@ export async function sealForm(input: {
   const contentKey = random(32)
   const formKey = await derive(contentKey, "form", formId)
   const noticeKey = await derive(contentKey, "notice", formId)
-  const form = await sealBox(formKey, label("form", formId), pack(checkForm({ firmPublicKey, endsAt, content }), FORM_BLOCK))
+  const form = await sealBox(formKey, label("form", formId), packChecked(checkForm, { firmPublicKey, endsAt, content }, FORM_BLOCK))
   const formDigest = fromBase64url(await digest(form))
   const links = await Promise.all(
     recipients.map(async ({ notice }) => {
@@ -90,7 +94,12 @@ export async function sealForm(input: {
         label("link key", formId, id),
         concat(contentKey, formDigest),
       )
-      return { id, secret, key, notice: await sealBox(noticeKey, label("notice", formId, id), pack(notice, NOTICE_BLOCK)) }
+      return {
+        id,
+        secret,
+        key,
+        notice: await sealBox(noticeKey, label("notice", formId, id), packChecked(checkNotice, notice, NOTICE_BLOCK)),
+      }
     }),
   )
   return { form, links }
@@ -197,7 +206,7 @@ async function ofAnswer(formId: Id, secret: string) {
 /** Seal an answer for the firm. The caller cannot open the result again. An answer has at most 100 files. */
 export async function sealAnswer(input: { formId: Id; secret: string; firmPublicKey: string; answer: Answer }): Promise<Bytes> {
   const shared = await ofAnswer(input.formId, input.secret)
-  const plaintext = pack(checkAnswer(input.answer), ANSWER_BLOCK)
+  const plaintext = packChecked(checkAnswer, input.answer, ANSWER_BLOCK)
   const { enc, ciphertext } = await hpke.seal({ ...shared, publicKey: fromBase64url(input.firmPublicKey), plaintext })
   return concat(new Uint8Array([VERSION]), enc, ciphertext)
 }

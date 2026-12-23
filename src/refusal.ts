@@ -15,7 +15,6 @@ export const REFUSALS = {
   too_large: 413,
   too_many_requests: 429,
   fault: 500,
-  busy: 503,
   relay_full: 503,
 } as const
 

@@ -267,6 +267,10 @@ test("an answer that is sealed well and is no answer does not open", async () =>
   await assert.rejects(open({ values: {}, files: [file, file] }), /not an answer/, "one id twice")
   const many = Array.from({ length: 101 }, () => ({ ...file, id: newId() }))
   await assert.rejects(open({ values: {}, files: many }), /not an answer/, "101 files")
+  assert.equal((await open({ values: {}, files: many.slice(1) })).files.length, 100)
+  const words = "a".repeat(1000)
+  assert.equal((await open({ values: {}, files: [{ ...file, name: words, type: words }] })).files[0]!.name, words)
+  await assert.rejects(open({ values: {}, files: [{ ...file, type: `${words}a` }] }), /not an answer/, "a very long type")
   for (const bad of [null, [], "x", {}, { values: {} }, { values: [], files: [] }, { values: null, files: [] }, { values: {}, files: {} }])
     await assert.rejects(open(bad), /not an answer/, JSON.stringify(bad))
   const wrong = { values: {}, files: [{ ...file, id: "x" }] }
@@ -295,6 +299,25 @@ test("a form and a notice with other fields do not open", async () => {
     const key = await sealBox(await derive(fromBase64url(first.secret), "link key", formId), label("link key", formId, first.id), plain)
     await assert.rejects(openForm({ formId, secret: first.secret, key, form }), /not a form/)
   }
+})
+
+test("a form that would not open is refused before it is sealed", async () => {
+  const good = { formId: newId(), endsAt: END, firmPublicKey: (await newFirmKeys()).publicKey, content: null as unknown }
+  const words = "a".repeat(1000)
+  const seal = (change: object, notice: unknown = { answeredBy: words, writeTo: words }) =>
+    sealForm({ ...good, ...change, recipients: [{ notice: notice as { answeredBy: string; writeTo: string } }] })
+  assert.equal((await seal({})).links.length, 1)
+  for (const change of [{ content: undefined }, { content: () => 1 }, { endsAt: "2026-12-21" }, { firmPublicKey: "x" }])
+    await assert.rejects(seal(change), /not a form/, String(Object.keys(change)))
+  for (const notice of [
+    null,
+    { answeredBy: "x" },
+    { answeredBy: "x", writeTo: undefined },
+    { answeredBy: 1, writeTo: "x" },
+    { answeredBy: `${words}a`, writeTo: "x" },
+    { answeredBy: "x", writeTo: `${words}a` },
+  ])
+    await assert.rejects(seal({}, notice), /not a notice/, JSON.stringify(notice))
 })
 
 test("the address of a link holds the secret only after the #", async () => {

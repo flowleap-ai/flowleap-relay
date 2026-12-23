@@ -59,5 +59,3 @@ export function readAnswerPost(body: unknown, limits: Limits): AnswerPost {
   const ids = list(files, limits.filesPerLink).map((id) => text(id, RANDOM_ID))
   return { answer: sealed(answer, limits.answerBytes, "too_large"), files: [...new Set(ids)] }
 }
-
-export const readConfirmation = (body: unknown): string => text(object(body, "digest").digest, DIGEST)

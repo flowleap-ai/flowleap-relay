@@ -4,6 +4,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { TestContext } from "node:test"
 import {
+  digest,
   type Answer,
   type Bytes,
   type FileEntry,
@@ -41,8 +42,12 @@ export type TestRelay = {
 }
 
 /** A relay in this process, on its own folder, with a clock that a test can move. */
-export async function testRelay(t: TestContext, limits: Partial<Limits> = {}, options: { proxyHops?: number } = {}): Promise<TestRelay> {
-  const data = dataFolder(t)
+export async function testRelay(
+  t: TestContext,
+  limits: Partial<Limits> = {},
+  options: { proxyHops?: number; data?: string } = {},
+): Promise<TestRelay> {
+  const data = options.data ?? dataFolder(t)
   const logs: string[] = []
   const clock = { now: Date.parse("2026-12-01T10:00:00Z"), jumped: 0 }
   const store = new Store({
@@ -78,6 +83,11 @@ async function call(url: string, method: string, bearer: string, body?: unknown,
   })
   const text = await answer.text()
   return { status: answer.status, body: text ? JSON.parse(text) : null }
+}
+
+async function download(url: string, bearer: string): Promise<{ status: number; bytes: Bytes }> {
+  const reply = await fetch(url, { headers: { authorization: `Bearer ${bearer}` } })
+  return { status: reply.status, bytes: new Uint8Array(await reply.arrayBuffer()) }
 }
 
 export type SentForm = {
@@ -126,9 +136,11 @@ export class Firm {
     if (reply.status !== 201) throw new Error(`the post was refused: ${reply.status} ${JSON.stringify(reply.body)}`)
     return sent
   }
-  async file(formId: Id, fileId: Id): Promise<{ status: number; bytes: Bytes }> {
-    const reply = await fetch(`${this.url}/v1/forms/${formId}/files/${fileId}`, { headers: { authorization: `Bearer ${this.credential}` } })
-    return { status: reply.status, bytes: new Uint8Array(await reply.arrayBuffer()) }
+  file(formId: Id, fileId: Id): Promise<{ status: number; bytes: Bytes }> {
+    return download(`${this.url}/v1/forms/${formId}/files/${fileId}`, this.credential)
+  }
+  answerBytes(formId: Id): Promise<{ status: number; bytes: Bytes }> {
+    return download(`${this.url}/v1/forms/${formId}/answer/bytes`, this.credential)
   }
   async events(after = 0): Promise<{ type: string; formId: Id; linkId: Id }[]> {
     const { body } = await this.call("GET", `/events?after=${after}`)
@@ -151,6 +163,9 @@ export class Person {
   async call(method: string, path: string, body?: unknown): Promise<Reply> {
     return call(`${this.url}/v1/link${path}`, method, await linkToken(this.sent.formId, this.link.secret), body, this.headers)
   }
+  async form(): Promise<{ status: number; bytes: Bytes }> {
+    return download(`${this.url}/v1/link/form`, await linkToken(this.sent.formId, this.link.secret))
+  }
   async upload(words: string | Bytes, name = "power.pdf"): Promise<{ entry: FileEntry; sealed: Blob; reply: Reply }> {
     const { entry, bytes } = await sealFile({ formId: this.sent.formId, linkId: this.link.id, file: new File([words], name) })
     const sealed = new Blob(await Array.fromAsync(bytes))
@@ -167,6 +182,12 @@ export class Person {
   }
 }
 
+/** The firm fetches the answer and says that it has it. */
+export async function confirm(firm: Firm, { formId }: SentForm): Promise<Reply> {
+  const { bytes } = await firm.answerBytes(formId)
+  return firm.call("POST", `/forms/${formId}/confirm/${await digest(bytes)}`)
+}
+
 /** All bytes that the relay has on the disk: the database, its side files and the uploads. */
 export function wholeStore(data: string): Buffer {
   const files = readdirSync(data, { recursive: true, withFileTypes: true }).filter((entry) => entry.isFile())
@@ -180,6 +201,7 @@ export function holds(store: Buffer, value: Uint8Array): boolean {
 }
 
 const sockets = new Set<Socket>()
+const SPACES = new Uint8Array(1_500_000).fill(32)
 
 /** A request that sends its head and the first bytes of its body, and then nothing. `reply` is all that comes back until the close. */
 export async function halfRequest(
@@ -208,6 +230,6 @@ export async function halfRequest(
   ]
   if (body.forwarded) head.push(`X-Forwarded-For: ${body.forwarded}`)
   socket.write(`${head.join("\r\n")}\r\n\r\n`)
-  if (body.send) socket.write(new Uint8Array(body.send).fill(32))
+  if (body.send) socket.write(SPACES.subarray(0, body.send))
   return { socket, reply }
 }

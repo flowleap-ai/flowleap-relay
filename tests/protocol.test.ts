@@ -1,9 +1,12 @@
 import assert from "node:assert/strict"
+import { cpSync } from "node:fs"
+import { join } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
 import { setTimeout as wait } from "node:timers/promises"
 import { digest, fromBase64url, newId, openAnswer, openFile, openForm, openNotice, toBase64url } from "../src/crypto/index.ts"
 import { changed, collect, inParts } from "./support/bytes.ts"
-import { DAY, Firm, halfRequest, Person, testRelay } from "./support/relay.ts"
+import { confirm, DAY, dataFolder, Firm, halfRequest, Person, type SentForm, testRelay } from "./support/relay.ts"
 
 test("a form goes out, an answer with files comes back, and the firm confirms it", async (t) => {
   const relay = await testRelay(t)
@@ -16,7 +19,7 @@ test("a form goes out, an answer with files comes back, and the firm confirms it
   const { body: open } = await anna.call("GET", "")
   assert.equal(open.state, "open")
   assert.equal(open.endsAt, sent.post.endsAt)
-  const form = await openForm({ formId, secret: anna.link.secret, key: fromBase64url(open.key), form: fromBase64url(open.form) })
+  const form = await openForm({ formId, secret: anna.link.secret, key: fromBase64url(open.key), form: (await anna.form()).bytes })
   assert.deepEqual(form, { firmPublicKey: keys.publicKey, endsAt: sent.post.endsAt, content: { note: "Which claims?" } })
 
   const upload = await anna.upload("the signed power")
@@ -33,15 +36,14 @@ test("a form goes out, an answer with files comes back, and the firm confirms it
   const { body: fetched } = await firm.call("GET", `/forms/${formId}/answer`)
   assert.equal(fetched.linkId, anna.link.id)
   assert.equal(fetched.answeredAt, "2026-12-01T10:00:00.000Z")
-  const answer = await openAnswer({ formId, secret: anna.link.secret, keys, sealed: fromBase64url(fetched.answer) })
+  const answer = await openAnswer({ formId, secret: anna.link.secret, keys, sealed: (await firm.answerBytes(formId)).bytes })
   assert.deepEqual(answer.values, { q1: "narrower" })
   assert.deepEqual(fetched.files, [{ id: upload.entry.id, size: upload.sealed.size }])
   const file = await firm.file(formId, upload.entry.id)
   const opened = await collect(openFile({ formId, linkId: anna.link.id, entry: answer.files[0]!, bytes: inParts(file.bytes, 1000) }))
   assert.equal(new TextDecoder().decode(opened), "the signed power")
 
-  const confirmation = { digest: await digest(fromBase64url(fetched.answer)) }
-  assert.deepEqual(await firm.call("POST", `/forms/${formId}/confirm`, confirmation), { status: 200, body: { state: "confirmed" } })
+  assert.deepEqual(await confirm(firm, sent), { status: 200, body: { state: "confirmed" } })
 
   // The other link still says who answered, after the answer itself is gone.
   const { body: other } = await tom.call("GET", "")
@@ -75,13 +77,15 @@ test("a lost response loses nothing: each call can be repeated", async (t) => {
   assert.equal((await firm.events()).length, 2, "one event for the open and one for the answer")
 
   const fetched = await firm.call("GET", `${path}/answer`)
+  const { bytes } = await firm.answerBytes(sent.formId)
   for (let round = 0; round < 3; round++) {
     assert.deepEqual(await firm.call("GET", `${path}/answer`), fetched)
+    assert.deepEqual(await firm.answerBytes(sent.formId), { status: 200, bytes })
     assert.equal((await firm.file(sent.formId, upload.entry.id)).status, 200)
   }
-  const confirmation = { digest: await digest(fromBase64url(fetched.body.answer)) }
-  await firm.call("POST", `${path}/confirm`, confirmation)
-  assert.deepEqual(await firm.call("POST", `${path}/confirm`, confirmation), { status: 200, body: { state: "confirmed" } })
+  const confirmation = `${path}/confirm/${await digest(bytes)}`
+  await firm.call("POST", confirmation)
+  assert.deepEqual(await firm.call("POST", confirmation), { status: 200, body: { state: "confirmed" } })
   assert.deepEqual(
     await firm.call("PUT", path, sent.post),
     { status: 200, body: { state: "confirmed" } },
@@ -95,13 +99,13 @@ test("only the answer that the firm names is confirmed", async (t) => {
   const relay = await testRelay(t)
   const firm = relay.firm()
   const sent = await firm.send()
-  const confirm = (digest: unknown) => firm.call("POST", `/forms/${sent.formId}/confirm`, { digest })
+  const confirm = (digest: string) => firm.call("POST", `/forms/${sent.formId}/confirm/${digest}`)
   const wrong = await digest(new Uint8Array(1))
   assert.deepEqual(await firm.call("GET", `/forms/${sent.formId}/answer`), { status: 409, body: { error: "not_answered" } })
   assert.deepEqual(await confirm(wrong), { status: 409, body: { error: "not_answered" } })
   await new Person(relay.url, sent, 0).answer({ q1: "a" })
   assert.deepEqual(await confirm(wrong), { status: 409, body: { error: "conflict" } })
-  assert.deepEqual(await confirm("x"), { status: 400, body: { error: "invalid" } })
+  assert.deepEqual(await confirm("x"), { status: 404, body: { error: "not_found" } })
   assert.equal((await firm.call("GET", `/forms/${sent.formId}/answer`)).status, 200)
 })
 
@@ -179,8 +183,11 @@ test("a withdrawn link stops at once, and the other link goes on", async (t) => 
   assert.deepEqual(await anna.call("GET", ""), { status: 200, body: { state: "closed", endsAt: sent.post.endsAt } })
   assert.deepEqual(await anna.answer({ q1: "a" }), { status: 410, body: { error: "closed" } })
   assert.equal((await anna.upload("x")).reply.status, 410)
+  assert.equal((await anna.form()).status, 410)
   assert.equal((await tom.call("GET", "")).body.state, "open")
+  assert.equal((await tom.form()).status, 200)
   await tom.answer({ q1: "b" })
+  assert.equal((await tom.form()).status, 409, "the form is not needed after the answer")
   assert.equal((await anna.call("GET", "")).body.state, "closed", "a withdrawn link does not hear who answered")
   assert.equal((await firm.call("DELETE", `/forms/${sent.formId}/links/${toBase64url(new Uint8Array(32))}`)).status, 404)
 })
@@ -209,9 +216,11 @@ test("a withdrawn form stops for each link, but an answer that arrived first is 
   await anna.answer({ q1: "a" })
   assert.deepEqual(await firm.call("DELETE", `/forms/${answered.formId}`), { status: 409, body: { error: "answered" } })
   await firm.call("DELETE", `/forms/${answered.formId}/links/${anna.link.id}`)
+  const { body: seen } = await new Person(relay.url, answered, 1).call("GET", "")
+  assert.equal(seen.notice, toBase64url(anna.link.notice), "the other link still shows who answered")
   const { body } = await firm.call("GET", `/forms/${answered.formId}/answer`)
   assert.equal(body.linkId, anna.link.id, "the withdrawal of the link that answered keeps the answer")
-  await firm.call("POST", `/forms/${answered.formId}/confirm`, { digest: await digest(fromBase64url(body.answer)) })
+  await confirm(firm, answered)
   assert.deepEqual(await firm.call("DELETE", `/forms/${answered.formId}`), { status: 200, body: { state: "withdrawn" } })
   assert.equal((await new Person(relay.url, answered, 1).call("GET", "")).body.state, "closed")
 })
@@ -238,12 +247,13 @@ test("a firm reaches only its own forms, and a foreign form looks like no form",
   const sent = await firm.send()
   const anna = new Person(relay.url, sent, 0)
   const { entry } = await anna.upload("x")
-  assert.equal((await firm.file(sent.formId, entry.id)).status, 404, "an upload is not there for the firm before the answer")
+  assert.equal((await firm.file(sent.formId, entry.id)).status, 409, "an upload is not there for the firm before the answer")
   await anna.answer({ q1: "a" }, [entry])
   const calls = (formId: string): [string, string, unknown?][] => [
     ["GET", `/forms/${formId}/answer`],
+    ["GET", `/forms/${formId}/answer/bytes`],
     ["GET", `/forms/${formId}/files/${entry.id}`],
-    ["POST", `/forms/${formId}/confirm`, { digest: sent.links[0]!.id }],
+    ["POST", `/forms/${formId}/confirm/${sent.links[0]!.id}`],
     ["DELETE", `/forms/${formId}`],
     ["DELETE", `/forms/${formId}/links/${sent.links[0]!.id}`],
   ]
@@ -305,7 +315,7 @@ test("the firm reads events in pages, each event once, also after other firms ha
   assert.equal(first.more, true)
   const second = (await firm.call("GET", `/events?after=${first.next}`)).body
   assert.deepEqual([second.events.length, second.next, second.more], [1, 3, false])
-  assert.deepEqual((await firm.call("GET", "/events?after=3")).body, { events: [], next: 3, more: false })
+  assert.deepEqual((await firm.call("GET", "/events?after=3")).body, { events: [], next: 3, more: false, waiting: [] })
   assert.equal((await firm.call("GET", "/events?after=-1")).status, 400)
 })
 
@@ -318,31 +328,78 @@ test("a place in the events that the relay never gave is refused, and the firm s
   assert.equal((await firm.events(0)).length, 1)
 })
 
-test("a credential that ends or is renewed while a body arrives writes nothing", async (t) => {
+test("an old copy of the volume hides no answer and no loss from the firm", async (t) => {
+  const relay = await testRelay(t)
+  const firm = relay.firm()
+  const [answered, lost, other] = [await firm.send(), await firm.send(), await firm.send()]
+  const data = dataFolder(t)
+  cpSync(relay.data, data, { recursive: true })
+  for (const place of [0, 1]) await new Person(relay.url, other, place).call("GET", "")
+  const { next } = (await firm.call("GET", "/events")).body
+  assert.equal(next, 2)
+
+  const old = await testRelay(t, {}, { data })
+  const again = new Firm(old.url, firm.credential, () => old.clock.now)
+  for (const sent of [answered, lost]) await new Person(old.url, sent, 0).answer({ q1: "a" })
+  const poll = async () => (await again.call("GET", `/events?after=${next}`)).body
+  assert.deepEqual((await poll()).events, [], "the copy gives the new events numbers that the firm already saw")
+  const waiting = (sent: SentForm, state: string) => ({ formId: sent.formId, state })
+  const sorted = (list: { formId: string }[]) => list.toSorted((a, b) => (a.formId < b.formId ? -1 : 1))
+  assert.deepEqual(sorted((await poll()).waiting), sorted([waiting(answered, "answered"), waiting(lost, "answered")]))
+  assert.deepEqual((await old.firm().call("GET", "/events")).body.waiting, [], "another firm")
+  await confirm(again, answered)
+  assert.deepEqual((await poll()).waiting, [waiting(lost, "answered")])
+  old.clock.now += 37 * DAY
+  old.store.sweep()
+  assert.deepEqual((await poll()).waiting, [waiting(lost, "expired")])
+})
+
+test("a credential opens nothing when one byte of its digest is different", async (t) => {
+  const relay = await testRelay(t)
+  const firm = relay.firm()
+  const db = new DatabaseSync(join(relay.data, "relay.db"))
+  const { secret_hash: right } = db.prepare("SELECT secret_hash FROM credentials").get() as { secret_hash: Uint8Array<ArrayBuffer> }
+  for (let at = 0; at < 32; at++) {
+    db.prepare("UPDATE credentials SET secret_hash = ?").run(changed(right, at))
+    // Over the limit of guesses, so the test asks the store.
+    assert.equal(relay.store.credentialOf(firm.credential), null, `byte ${at}`)
+  }
+  db.prepare("UPDATE credentials SET secret_hash = ?").run(right)
+  db.close()
+  assert.equal((await firm.call("GET", "/events")).status, 200)
+})
+
+test("a credential that ends or is renewed while a post arrives writes nothing", async (t) => {
   const relay = await testRelay(t)
   for (const change of ["end", "renew"]) {
     const firm = relay.firm()
     const id = firm.credential.split(".")[1]!
-    const answered = await firm.send()
-    await new Person(relay.url, answered, 0).answer({ q1: "a" })
-    const { body } = await firm.call("GET", `/forms/${answered.formId}/answer`)
-    const next = await firm.seal()
-    const calls: [string, string][] = [
-      [`PUT /v1/forms/${next.formId}`, JSON.stringify(next.post)],
-      [`POST /v1/forms/${answered.formId}/confirm`, JSON.stringify({ digest: await digest(fromBase64url(body.answer)) })],
-    ]
-    const open = await Promise.all(calls.map(([route, text]) => halfRequest(relay.url, firm.credential, route, { length: text.length })))
+    const { formId, post } = await firm.seal()
+    const text = JSON.stringify(post)
+    const { socket, reply } = await halfRequest(relay.url, firm.credential, `PUT /v1/forms/${formId}`, { length: text.length })
     await wait(50)
-    const now = change === "end" ? null : new Firm(relay.url, relay.store.renewCredential(id), firm.now)
-    if (!now) relay.store.endCredential(id, { deleteAnswers: true })
-    open.forEach(({ socket }, at) => socket.write(calls[at]![1]))
-    for (const { reply } of open) assert.match(await reply, /^HTTP\/1.1 401/, change)
-    if (now) {
-      assert.equal((await now.call("GET", `/forms/${next.formId}/answer`)).status, 404, "the post")
-      assert.equal((await now.call("GET", `/forms/${answered.formId}/answer`)).status, 200, "the confirmation")
-    }
-    assert.equal(relay.store.credentials().find((row) => row.id === id)!.forms, now ? 1 : 0)
+    if (change === "end") relay.store.endCredential(id)
+    else relay.store.renewCredential(id)
+    socket.write(text)
+    assert.match(await reply, /^HTTP\/1.1 401/, change)
+    assert.equal(relay.store.credentials().find((row) => row.id === id)!.forms, 0)
   }
+})
+
+test("a credential that ended in the moment before a change writes nothing", async (t) => {
+  const relay = await testRelay(t)
+  const firm = relay.firm()
+  const sent = await firm.send()
+  await new Person(relay.url, sent, 0).answer({ q1: "a" })
+  const credential = relay.store.credentialOf(firm.credential)!
+  relay.store.renewCredential(credential.id)
+  const [link] = sent.links
+  for (const work of [
+    () => relay.store.confirm(credential, sent.formId, link!.id),
+    () => relay.store.withdraw(credential, sent.formId),
+    () => relay.store.withdrawLink(credential, sent.formId, link!.id),
+  ])
+    assert.throws(work, /unauthorized/)
 })
 
 test("a person cannot delete the upload of another link", async (t) => {

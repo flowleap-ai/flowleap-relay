@@ -1,6 +1,6 @@
 // Slow callers against a relay with little memory. Start the relay in a container with a limit and one trusted proxy hop, then:
 //   node scripts/flood.ts <url> <credential of the attacked firm> <credential of another firm>
-// It opens many bodies that never end and many answers that nobody reads. The other firm must go on all the time.
+// It opens many bodies that never end and many files that nobody reads. The other firm, and the polls of the attacked firm, must go on.
 import type { Socket } from "node:net"
 import { setTimeout as wait } from "node:timers/promises"
 import { linkToken, toBase64url } from "../src/crypto/index.ts"
@@ -34,16 +34,18 @@ async function flood(name: string, count: number, tokenAt: (at: number) => Promi
     await wait(50)
   }
   let slowest = 0
+  let polls = 0
   for (let round = 0; round < 10; round++) {
     const started = performance.now()
     const sent = await bystander.send()
     await new Person(url, sent, 0, { "x-forwarded-for": "203.0.113.9" }).answer({ q1: "a" })
     slowest = Math.max(slowest, performance.now() - started)
+    if ((await firm.call("GET", "/events")).status === 200) polls++
     await wait(300)
   }
   for (const socket of open) socket.destroy()
   console.log(
-    `${name}: ${count} connections, replies ${JSON.stringify(Object.fromEntries(replies))}; the other firm: slowest ${slowest.toFixed(0)} ms`,
+    `${name}: ${count} connections, replies ${JSON.stringify(Object.fromEntries(replies))}; the other firm: slowest ${slowest.toFixed(0)} ms; polls of the attacked firm: ${polls} of 10`,
   )
   await wait(500)
 }
@@ -51,10 +53,14 @@ async function flood(name: string, count: number, tokenAt: (at: number) => Promi
 const withdrawn = await firm.send()
 await firm.call("DELETE", `/forms/${withdrawn.formId}/links/${withdrawn.links[0]!.id}`)
 const forms = await Promise.all(Array.from({ length: 10 }, () => firm.send({ names: Array(50).fill("one") })))
-const large = await firm.seal()
-await firm.call("PUT", `/forms/${large.formId}`, { ...large.post, form: toBase64url(new Uint8Array(4_000_000)) })
+const large: SentForm[] = []
+for (let at = 0; at < 9; at++) {
+  const sent = await firm.seal({ names: Array(50).fill("one") })
+  await firm.call("PUT", `/forms/${sent.formId}`, { ...sent.post, form: toBase64url(new Uint8Array(4_000_000)) })
+  large.push(sent)
+}
 
 await flood("one withdrawn link", 420, () => token(withdrawn, 0), "POST /v1/link/answer", LENGTH)
 await flood("500 open links", 500, (at) => token(forms[at % 10]!, Math.floor(at / 10)), "POST /v1/link/answer", LENGTH)
-await flood("one open link that does not read", 420, () => token(large, 0), "GET /v1/link", 0)
+await flood("420 open links that do not read", 420, (at) => token(large[at % 9]!, Math.floor(at / 9)), "GET /v1/link/form", 0)
 await flood("forms of the firm that do not end", 100, async () => attacked, `PUT /v1/forms/${"a".repeat(22)}`, 5_000_000)

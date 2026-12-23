@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs"
 import { stripTypeScriptTypes } from "node:module"
 import { test } from "node:test"
 import { chromium } from "playwright"
-import { digest, fromBase64url, linkAddress, openAnswer, openFile } from "../src/crypto/index.ts"
+import { digest, linkAddress, openAnswer, openFile } from "../src/crypto/index.ts"
 import { collect, inParts } from "./support/bytes.ts"
 import { Person, testRelay } from "./support/relay.ts"
 
@@ -38,7 +38,8 @@ test("a browser opens the form, seals a file and the answer, and no request carr
     const call = (method: string, path: string, body?: Blob | string) =>
       fetch(`/v1/link${path}`, { method, headers: { authorization: `Bearer ${token}` }, ...(body ? { body } : {}) })
     const open: any = await (await call("GET", "")).json()
-    const form = await crypt.openForm({ formId, secret, key: crypt.fromBase64url(open.key), form: crypt.fromBase64url(open.form) })
+    const sealedForm = new Uint8Array(await (await call("GET", "/form")).arrayBuffer())
+    const form = await crypt.openForm({ formId, secret, key: crypt.fromBase64url(open.key), form: sealedForm })
 
     const linkId = await crypt.digest(crypt.fromBase64url(token))
     const content = new Uint8Array(size).map((_, at) => at % 251)
@@ -60,8 +61,7 @@ test("a browser opens the form, seals a file and the answer, and no request carr
   }, 200_000)
   assert.deepEqual(seen, { content: { note: "Which claims? Größe, 請求項" }, uploaded: 201, answered: 200, again: "closed" })
 
-  const { body } = await firm.call("GET", `/forms/${formId}/answer`)
-  const answer = await openAnswer({ formId, secret, keys, sealed: fromBase64url(body.answer) })
+  const answer = await openAnswer({ formId, secret, keys, sealed: (await firm.answerBytes(formId)).bytes })
   assert.deepEqual(answer.values, { q1: "das engere Set" })
   const entry = answer.files[0]!
   assert.deepEqual([entry.name, entry.type], ["Vollmacht größe.pdf", "application/pdf"])

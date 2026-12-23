@@ -8,8 +8,8 @@ import { createInterface } from "node:readline"
 import { type TestContext, test } from "node:test"
 import { setTimeout as wait } from "node:timers/promises"
 import { promisify } from "node:util"
-import { digest, fromBase64url, linkToken, newId } from "../src/crypto/index.ts"
-import { dataFolder, Firm, Person } from "./support/relay.ts"
+import { digest, linkToken, newId, toBase64url } from "../src/crypto/index.ts"
+import { confirm, dataFolder, Firm, halfRequest, Person } from "./support/relay.ts"
 
 const source = (name: string) => new URL(`../src/${name}`, import.meta.url).pathname
 
@@ -68,9 +68,9 @@ test("a crash in the middle of an upload, and between the fetch and the confirma
   const socket = connect(relay.port, "127.0.0.1").on("error", () => {})
   socket.write(`PUT /v1/link/files/${newId()} HTTP/1.1\r\nHost: r\r\nAuthorization: Bearer ${token}\r\nContent-Length: 90000\r\n\r\n`)
   socket.write(new Uint8Array(50_000))
-  while (readdirSync(join(data, "files")).length < 2) await wait(5)
+  while (readdirSync(join(data, "files")).length < 4) await wait(5)
   await restart()
-  assert.equal(readdirSync(join(data, "files")).length, 1, "the half upload is gone, the whole one is there")
+  assert.equal(readdirSync(join(data, "files")).length, 3, "the half upload is gone, the whole one and the two forms are there")
 
   assert.equal((await person(sent).answer({ q1: "a" }, [kept.entry])).status, 200)
   await restart()
@@ -79,13 +79,53 @@ test("a crash in the middle of an upload, and between the fetch and the confirma
   await restart()
   assert.deepEqual(await firm.call("GET", `/forms/${sent.formId}/answer`), fetched)
   assert.equal((await firm.file(sent.formId, kept.entry.id)).bytes.length, kept.sealed.size)
-  const confirmation = { digest: await digest(fromBase64url(fetched.body.answer)) }
-  await firm.call("POST", `/forms/${sent.formId}/confirm`, confirmation)
+  const confirmation = `/forms/${sent.formId}/confirm/${await digest((await firm.answerBytes(sent.formId)).bytes)}`
+  await firm.call("POST", confirmation)
   await restart()
-  assert.deepEqual(await firm.call("POST", `/forms/${sent.formId}/confirm`, confirmation), { status: 200, body: { state: "confirmed" } })
-  assert.deepEqual(readdirSync(join(data, "files")), [])
+  assert.deepEqual(await firm.call("POST", confirmation), { status: 200, body: { state: "confirmed" } })
+  assert.equal(readdirSync(join(data, "files")).length, 1, "the second form")
   assert.equal(await stop(relay.child, "SIGTERM"), 0)
   assert.equal(JSON.parse(relay.lines.at(-1)!).event, "stopped")
+})
+
+test("a link that reads nothing and ends nothing makes no other call wait, in 256 MB", async (t) => {
+  const data = dataFolder(t)
+  const relay = await start(t, data, { NODE_OPTIONS: "--max-old-space-size=256" })
+  const firm = await newFirm(data, relay.url)
+  const seal = async () => {
+    const sent = await firm.seal()
+    const large = { ...sent, post: { ...sent.post, form: toBase64url(new Uint8Array(4_000_000)) } }
+    assert.equal((await firm.call("PUT", `/forms/${large.formId}`, large.post)).status, 201)
+    return large
+  }
+  const [sent, answered] = [await seal(), await seal()]
+  await new Person(relay.url, answered, 0).answer({ q1: "a" })
+  const token = await linkToken(sent.formId, sent.links[0]!.secret)
+  const open = [await halfRequest(relay.url, token, "POST /v1/link/answer", { length: 1_398_000, send: 1_397_999 })]
+  for (let at = 0; at < 100; at++) {
+    const { socket, reply } = await halfRequest(relay.url, token, "GET /v1/link/form", { length: 0 })
+    socket.pause()
+    open.push({ socket, reply })
+  }
+  // The same calls again on one connection, which then ends.
+  const pipelined = connect(relay.port, "127.0.0.1").on("error", () => {})
+  pipelined.write(`GET /v1/link/form HTTP/1.1\r\nHost: r\r\nAuthorization: Bearer ${token}\r\n\r\n`.repeat(30))
+  await wait(100)
+  pipelined.destroy()
+
+  const tom = new Person(relay.url, sent, 1)
+  for (let round = 0; round < 60; round++) {
+    assert.equal((await firm.call("GET", "/events")).status, 200)
+    if (round % 6 === 0) assert.equal((await tom.call("GET", "")).status, 200)
+  }
+  assert.equal((await tom.form()).bytes.length, 4_000_000)
+  assert.equal((await confirm(firm, answered)).status, 200)
+  assert.equal((await tom.answer({ q1: "a" })).status, 200)
+  assert.equal((await confirm(firm, sent)).status, 200)
+  assert.deepEqual(await firm.call("DELETE", `/forms/${sent.formId}`), { status: 200, body: { state: "withdrawn" } })
+  for (const { socket } of open) socket.destroy()
+  for (let round = 0; round < 200 && readdirSync(join(data, "files")).length; round++) await wait(5)
+  assert.deepEqual(readdirSync(join(data, "files")), [], "the body that did not end is gone")
 })
 
 test("no path of a caller stops the relay", async (t) => {
@@ -108,7 +148,7 @@ test("a stop lets an open upload end", async (t) => {
   socket.on("data", (part) => (reply += part))
   socket.write(`PUT /v1/link/files/${newId()} HTTP/1.1\r\nHost: r\r\nAuthorization: Bearer ${token}\r\nContent-Length: 1000\r\n\r\n`)
   socket.write(new Uint8Array(500))
-  while (readdirSync(join(data, "files")).length === 0) await wait(5)
+  while (readdirSync(join(data, "files")).length < 2) await wait(5)
   const stopped = stop(relay.child, "SIGTERM")
   await wait(100)
   socket.write(new Uint8Array(500))
@@ -150,8 +190,10 @@ test("no other user of the host can read the database or an upload", async (t) =
   const relay = await start(t, data)
   const firm = await newFirm(data, relay.url)
   await new Person(relay.url, await firm.send(), 0).upload("x")
-  const [upload] = readdirSync(join(data, "files"))
-  for (const name of ["relay.db", "files", join("files", upload!)]) assert.equal(statSync(join(data, name)).mode & 0o077, 0, name)
+  const files = readdirSync(join(data, "files"))
+  assert.equal(files.length, 2)
+  for (const name of ["relay.db", "files", ...files.map((file) => join("files", file))])
+    assert.equal(statSync(join(data, name)).mode & 0o077, 0, name)
 })
 
 test("the command of the operator says when it does not know the folder", async () => {

@@ -1,11 +1,23 @@
-// The store of the relay: one SQLite database and one folder of uploads, on one volume. It holds sealed bytes, ids, sizes and times.
+// The store of the relay: one SQLite database and one folder of files, on one volume. It holds sealed bytes, ids, sizes and times.
 //
 // A form is `open` until one of three things happens: a link answers it (`answered`), the firm withdraws it (`withdrawn`), or its end comes.
 // `answered` becomes `confirmed` when the firm says that it has the answer. Each change is one transaction, so of two answers one wins.
 //
-// The row of an upload is written after its file is whole and on the disk. A file with no row is no upload: `sweep` deletes it.
+// Each sealed form, answer and upload is a file, so a slow caller never holds a whole one in memory. A body that arrives also goes to a file
+// first. The row of a file is written after the file is whole and on the disk. A file with no row is not stored: `sweep` deletes it.
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto"
-import { createWriteStream, closeSync, fsyncSync, mkdirSync, openSync, readdirSync, rmSync, statfsSync } from "node:fs"
+import {
+  createWriteStream,
+  closeSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statfsSync,
+  writeFileSync,
+} from "node:fs"
 import { join } from "node:path"
 import type { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
@@ -34,14 +46,12 @@ const SCHEMA = `
     post_hash TEXT NOT NULL,
     ends_at INTEGER NOT NULL,
     delete_at INTEGER NOT NULL,
-    bytes INTEGER NOT NULL,
     answered_at INTEGER,
     answered_link TEXT,
-    answer_hash TEXT,
-    answer BLOB,
-    form BLOB
+    answer_hash TEXT
   ) STRICT;
-  CREATE INDEX forms_of_credential ON forms (credential_id, bytes);
+  CREATE INDEX forms_of_credential ON forms (credential_id);
+  CREATE INDEX forms_waiting ON forms (credential_id) WHERE state = 'answered';
   CREATE INDEX forms_to_delete ON forms (delete_at);
   CREATE TABLE links (
     id TEXT PRIMARY KEY,
@@ -52,11 +62,12 @@ const SCHEMA = `
     notice BLOB
   ) STRICT;
   CREATE INDEX links_of_form ON links (form_id);
+  -- The id of an upload has 22 letters. The sealed form has the id 'form' and no link, and the sealed answer has the id 'answer'.
   CREATE TABLE files (
     stored_as TEXT PRIMARY KEY,
     credential_id TEXT NOT NULL REFERENCES credentials,
     form_id TEXT NOT NULL REFERENCES forms ON DELETE CASCADE,
-    link_id TEXT NOT NULL REFERENCES links ON DELETE CASCADE,
+    link_id TEXT REFERENCES links ON DELETE CASCADE,
     id TEXT NOT NULL,
     size INTEGER NOT NULL,
     hash TEXT NOT NULL,
@@ -75,7 +86,7 @@ const SCHEMA = `
     PRIMARY KEY (credential_id, seq)
   ) STRICT, WITHOUT ROWID;
   CREATE INDEX events_of_form ON events (form_id);
-  CREATE INDEX events_expired ON events (at) WHERE type = 'expired';
+  CREATE INDEX events_expired ON events (credential_id) WHERE type = 'expired';
   CREATE TABLE sweeps (last_at INTEGER NOT NULL) STRICT;
   PRAGMA user_version = 1;
 `
@@ -88,8 +99,6 @@ type FormRow = {
   state: State
   post_hash: string
   ends_at: number
-  /** The sealed form and the sealed answer. */
-  bytes: number
   answered_at: number | null
   answered_link: string | null
   answer_hash: string | null
@@ -108,13 +117,18 @@ export type Credential = { id: string; secretHash: Uint8Array }
 
 type FileRow = { stored_as: string; id: string; size: number; hash: string }
 
+export type StoredFile = { path: string; size: number }
+
 export type LinkView =
-  | { state: "open"; endsAt: string; form: string; key: string }
+  | { state: "open"; endsAt: string; key: string }
   | { state: "answered"; answeredAt: string; by: "you" }
   | { state: "answered"; answeredAt: string; by: "other"; linkId: string; key: string; notice: string }
   | { state: "closed"; endsAt: string }
 
-type OpenUpload = { storedAs: string; credentialId: string; formId: string; linkId: string; size: number }
+/** Whose file it is. The body of an answer counts for nobody: it must always have room. */
+type Owner = { credentialId?: string; formId?: string; linkId?: string }
+/** A body that is arriving. */
+type OpenBody = Owner & { storedAs: string; size: number }
 
 const sha256 = (data: Uint8Array | string) => createHash("sha256").update(data)
 const base64url = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64url")
@@ -138,7 +152,7 @@ export class Store {
   readonly #monotonic: () => number
   readonly #folder: string
   readonly #db: DatabaseSync
-  readonly #uploads = new Set<OpenUpload>()
+  readonly #bodies = new Set<OpenBody>()
   /** The files of the rows that the change of this moment deleted. */
   #dropped: string[] = []
 
@@ -242,6 +256,12 @@ export class Store {
     })
   }
 
+  /** The body of a post. A repeated post needs no room. */
+  receivePost({ id }: Credential, formId: string, size: number, content: Readable): Promise<string> {
+    if (!this.#get("SELECT 1 FROM forms WHERE id = ? AND credential_id = ?", formId, id)) this.#checkRoom(id, size)
+    return this.#receiveText({ credentialId: id }, size, content)
+  }
+
   post(credential: Credential, formId: string, post: FormPost): { created: boolean; state: State } {
     const credentialId = credential.id
     const { endsAt, form, links } = post
@@ -260,11 +280,11 @@ export class Store {
       if (links.some((link) => this.#get("SELECT 1 FROM links WHERE id = ?", link.id))) throw new Refusal("conflict")
       const forms = this.#number("SELECT count(*) AS n FROM forms WHERE credential_id = ?", credentialId)
       if (forms >= this.limits.formsPerCredential) throw new Refusal("quota")
-      this.#checkRoom(credentialId, form.length)
       this.#run(
-        `INSERT INTO forms (id, credential_id, state, post_hash, ends_at, delete_at, bytes, form) VALUES (?, ?, 'open', ?, ?, ?, ?, ?)`,
-        ...[formId, credentialId, postHash, endsAt, endsAt + this.limits.daysAfterEnd * DAY, form.length, form],
+        `INSERT INTO forms (id, credential_id, state, post_hash, ends_at, delete_at) VALUES (?, ?, 'open', ?, ?, ?)`,
+        ...[formId, credentialId, postHash, endsAt, endsAt + this.limits.daysAfterEnd * DAY],
       )
+      this.#keep(form, { credentialId, formId }, "form")
       for (const { id, key, notice } of links)
         this.#run("INSERT INTO links (id, form_id, key, notice) VALUES (?, ?, ?, ?)", id, formId, key, notice)
       return { created: true, state: "open" }
@@ -272,7 +292,7 @@ export class Store {
   }
 
   events(credentialId: string, after: number) {
-    // The relay lost its data, or an old copy of its volume came back. New events would hide behind this place.
+    // An old copy of the volume came back. The firm reads again from 0 what the copy knows.
     if (after > this.#number("SELECT last_event AS n FROM credentials WHERE id = ?", credentialId)) throw new Refusal("unknown_place")
     const most = this.limits.eventsPerPage
     const rows = this.#all<{ seq: number; type: string; form_id: string; link_id: string; at: number }>(
@@ -282,22 +302,45 @@ export class Store {
     const events = rows.slice(0, most).map(({ seq, type, form_id, link_id, at }) => {
       return { seq, type, formId: form_id, linkId: link_id, at: iso(at) }
     })
-    return { events, next: events.at(-1)?.seq ?? after, more: rows.length > most }
+    // An old copy can also give a new event a number that the firm already saw. So what needs the firm does not depend on its place.
+    const waiting = this.#all<{ formId: string; state: "answered" | "expired" }>(
+      `SELECT id AS formId, state FROM forms WHERE credential_id = ? AND state = 'answered'
+       UNION ALL SELECT form_id, type FROM events WHERE credential_id = ? AND type = 'expired'`,
+      ...[credentialId, credentialId],
+    )
+    return { events, next: events.at(-1)?.seq ?? after, more: rows.length > most, waiting }
   }
 
   answer(credentialId: string, formId: string) {
+    const form = this.#answered(credentialId, formId)
+    const files = this.#all<{ id: string; size: number }>(
+      "SELECT id, size FROM files WHERE form_id = ? AND id NOT IN ('form', 'answer') ORDER BY id",
+      formId,
+    )
+    return { linkId: form.answered_link, answeredAt: iso(form.answered_at!), files }
+  }
+
+  answerBytes(credentialId: string, formId: string): StoredFile {
+    this.#answered(credentialId, formId)
+    return this.#file(formId, "answer")
+  }
+
+  /** A file of the sent answer. An upload that is not in an answer is not there for the firm. */
+  file(credentialId: string, formId: string, fileId: string): StoredFile {
+    this.#answered(credentialId, formId)
+    return this.#file(formId, fileId)
+  }
+
+  /** The form with its answer, which waits for the firm. */
+  #answered(credentialId: string, formId: string): FormRow {
     const form = this.#formOf(credentialId, formId)
     if (form.state === "open") throw new Refusal("not_answered")
     if (form.state !== "answered") throw new Refusal("gone")
-    const { answer } = this.#get<{ answer: Uint8Array }>("SELECT answer FROM forms WHERE id = ?", formId)!
-    const files = this.#all<{ id: string; size: number }>("SELECT id, size FROM files WHERE form_id = ? ORDER BY id", formId)
-    return { linkId: form.answered_link, answeredAt: iso(form.answered_at!), answer: base64url(answer), files }
+    return form
   }
 
-  /** The place of a file of the sent answer. An upload that is not in an answer is not there for the firm. */
-  file(credentialId: string, formId: string, fileId: string): { path: string; size: number } {
-    if (this.#formOf(credentialId, formId).state !== "answered") throw new Refusal("not_found")
-    const file = this.#get<FileRow>("SELECT stored_as, size FROM files WHERE form_id = ? AND id = ?", formId, fileId)
+  #file(formId: string, id: string): StoredFile {
+    const file = this.#get<FileRow>("SELECT stored_as, size FROM files WHERE form_id = ? AND id = ?", formId, id)
     if (!file) throw new Refusal("not_found")
     return { path: join(this.#folder, file.stored_as), size: file.size }
   }
@@ -312,7 +355,7 @@ export class Store {
       if (!form.answer_hash) throw new Refusal("not_answered")
       if (form.answer_hash !== digest) throw new Refusal("conflict")
       if (form.state !== "answered") return { state: form.state }
-      this.#run("UPDATE forms SET state = 'confirmed', form = NULL, answer = NULL, bytes = 0 WHERE id = ?", formId)
+      this.#run("UPDATE forms SET state = 'confirmed' WHERE id = ?", formId)
       this.#run("UPDATE links SET key = NULL WHERE id = ?", form.answered_link)
       this.#run("UPDATE links SET notice = NULL WHERE form_id = ? AND id <> ?", formId, form.answered_link)
       this.#dropFiles("form_id = ?", formId)
@@ -329,13 +372,14 @@ export class Store {
     })
   }
 
-  /** One link stops. An answer that it sent stays, and the last link of an open form takes the form with it. */
+  /** One link stops. An answer that it sent stays, with its notice for the other links, and the last link of an open form takes the form with it. */
   withdrawLink(credential: Credential, formId: string, linkId: string): { state: State } {
     return this.#changeOf(credential, () => {
-      const { state } = this.#formOf(credential.id, formId)
+      const { state, answered_link: answeredLink } = this.#formOf(credential.id, formId)
       const found = this.#run(
-        "UPDATE links SET key = NULL, withdrawn_at = coalesce(withdrawn_at, ?) WHERE id = ? AND form_id = ?",
-        ...[this.#now(), linkId, formId],
+        `UPDATE links SET key = NULL, notice = CASE id WHEN ? THEN notice END, withdrawn_at = coalesce(withdrawn_at, ?)
+         WHERE id = ? AND form_id = ?`,
+        ...[answeredLink, this.#now(), linkId, formId],
       )
       if (!found) throw new Refusal("not_found")
       if (state !== "open") return { state }
@@ -347,14 +391,14 @@ export class Store {
   }
 
   #withdrawForm(formId: string): void {
-    this.#run("UPDATE forms SET state = 'withdrawn', form = NULL, bytes = 0 WHERE id = ?", formId)
+    this.#run("UPDATE forms SET state = 'withdrawn' WHERE id = ?", formId)
     this.#run("UPDATE links SET key = NULL, notice = NULL WHERE form_id = ?", formId)
     this.#dropFiles("form_id = ?", formId)
   }
 
   #formOf(credentialId: string, formId: string): FormRow {
     const form = this.#get<FormRow>(
-      "SELECT id, state, ends_at, bytes, answered_at, answered_link, answer_hash FROM forms WHERE id = ? AND credential_id = ?",
+      "SELECT id, state, ends_at, answered_at, answered_link, answer_hash FROM forms WHERE id = ? AND credential_id = ?",
       ...[formId, credentialId],
     )
     if (!form) throw new Refusal("not_found")
@@ -370,7 +414,7 @@ export class Store {
 
   #link(id: string): Link | null {
     return this.#get<Link>(
-      `SELECT links.id, form_id, opened_at, withdrawn_at, credential_id, state, ends_at, bytes, answered_at, answered_link, answer_hash
+      `SELECT links.id, form_id, opened_at, withdrawn_at, credential_id, state, ends_at, answered_at, answered_link, answer_hash
        FROM links JOIN forms ON forms.id = form_id WHERE links.id = ?`,
       id,
     )
@@ -387,11 +431,14 @@ export class Store {
         this.#run("UPDATE links SET opened_at = ? WHERE id = ?", this.#now(), link.id)
         this.#addEvent(link, "opened")
       })
-    const row = this.#get<{ form: Uint8Array; key: Uint8Array }>(
-      "SELECT form, key FROM forms JOIN links ON form_id = forms.id WHERE links.id = ?",
-      link.id,
-    )!
-    return { state, endsAt: iso(link.ends_at), form: base64url(row.form), key: base64url(row.key) }
+    const { key } = this.#get<{ key: Uint8Array }>("SELECT key FROM links WHERE id = ?", link.id)!
+    return { state, endsAt: iso(link.ends_at), key: base64url(key) }
+  }
+
+  /** The sealed form. Only `view` gives the key for it, so `view` counts as the opening. */
+  form(link: Link): StoredFile {
+    this.#openLink(link.id)
+    return this.#file(link.form_id, "form")
   }
 
   #answeredView(link: Link): LinkView {
@@ -420,20 +467,41 @@ export class Store {
 
   async upload(link: Link, fileId: string, size: number, content: Readable): Promise<{ created: boolean }> {
     const { credential_id: credentialId, form_id: formId } = this.#openLink(link.id)
-    if (size > this.limits.fileBytes) throw new Refusal("too_large")
-    const hash = createHash("sha256")
     const known = this.#get<FileRow>("SELECT hash FROM files WHERE link_id = ? AND id = ?", link.id, fileId)
     if (known) {
       // Only read it: a repeat takes no room, so it must not write to the disk.
+      const hash = createHash("sha256")
       for await (const part of content) hash.update(part)
       if (hash.digest("base64url") !== known.hash) throw new Refusal("conflict")
       return { created: false }
     }
     this.#checkUpload(link, size)
-    const upload = { storedAs: newId(), credentialId, formId, linkId: link.id, size }
-    const path = join(this.#folder, upload.storedAs)
-    // An open upload counts as stored, so uploads at the same time cannot pass a limit together.
-    this.#uploads.add(upload)
+    const owner = { credentialId, formId, linkId: link.id }
+    const created = await this.#receive(owner, size, content, (storedAs, hash) =>
+      this.#addUpload(owner, { stored_as: storedAs, id: fileId, size, hash }),
+    )
+    return { created }
+  }
+
+  /** False when the relay has the same upload already. */
+  #addUpload(owner: Required<Owner>, file: FileRow): boolean {
+    this.#flushFolder()
+    return this.#change(() => {
+      this.#openLink(owner.linkId)
+      const known = this.#get<FileRow>("SELECT hash FROM files WHERE link_id = ? AND id = ?", owner.linkId, file.id)
+      if (known && known.hash !== file.hash) throw new Refusal("conflict")
+      if (!known) this.#addFile(owner, file)
+      return !known
+    })
+  }
+
+  /** Write a body to a new file, part by part, so that a slow caller holds no memory. Without a true from `keep` the file goes again. */
+  async #receive(owner: Owner, size: number, content: Readable, keep: (storedAs: string, hash: string) => boolean): Promise<boolean> {
+    const body = { ...owner, storedAs: newId(), size }
+    const path = join(this.#folder, body.storedAs)
+    const hash = createHash("sha256")
+    // An open body counts as stored, so bodies at the same time cannot pass a limit together.
+    this.#bodies.add(body)
     let kept = false
     try {
       const hashed = async function* (parts: AsyncIterable<Buffer>) {
@@ -443,38 +511,47 @@ export class Store {
         }
       }
       await pipeline(content, hashed, createWriteStream(path, { flags: "wx", mode: 0o600, flush: true }))
-      this.#flushFolder()
-      kept = this.#addFile(upload, fileId, hash.digest("base64url"))
-      return { created: kept }
+      kept = keep(body.storedAs, hash.digest("base64url"))
+      return kept
     } finally {
-      this.#uploads.delete(upload)
+      this.#bodies.delete(body)
       if (!kept) rmSync(path, { force: true })
     }
   }
 
-  /** False when the relay has the same upload already. */
-  #addFile({ storedAs, credentialId, formId, linkId, size }: OpenUpload, fileId: string, hash: string): boolean {
-    return this.#change(() => {
-      this.#openLink(linkId)
-      const known = this.#get<FileRow>("SELECT hash FROM files WHERE link_id = ? AND id = ?", linkId, fileId)
-      if (known && known.hash !== hash) throw new Refusal("conflict")
-      if (known) return false
-      this.#run(
-        "INSERT INTO files (stored_as, credential_id, form_id, link_id, id, size, hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        ...[storedAs, credentialId, formId, linkId, fileId, size, hash, this.#now()],
-      )
-      return true
+  /** The text of a whole body. Only one is in memory at a time, because the caller uses it at once. */
+  async #receiveText(owner: Owner, size: number, content: Readable): Promise<string> {
+    let text = ""
+    await this.#receive(owner, size, content, (storedAs) => {
+      text = readFileSync(join(this.#folder, storedAs), "utf8")
+      return false
     })
+    return text
+  }
+
+  /** Write sealed bytes to a file of their own, in a change. If the change fails, the file has no row and `sweep` deletes it. */
+  #keep(bytes: Uint8Array, owner: Owner, id: "form" | "answer"): void {
+    const file = { stored_as: newId(), id, size: bytes.length, hash: sha256(bytes).digest("base64url") }
+    writeFileSync(join(this.#folder, file.stored_as), bytes, { flag: "wx", mode: 0o600, flush: true })
+    this.#flushFolder()
+    this.#addFile(owner, file)
+  }
+
+  #addFile({ credentialId, formId, linkId }: Owner, { stored_as, id, size, hash }: FileRow): void {
+    this.#run(
+      "INSERT INTO files (stored_as, credential_id, form_id, link_id, id, size, hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+      ...[stored_as, credentialId!, formId!, linkId ?? null, id, size, hash, this.#now()],
+    )
   }
 
   #checkUpload(link: Link, size: number): void {
-    const open = [...this.#uploads]
+    const open = [...this.#bodies]
     const ofLink = open.filter((upload) => upload.linkId === link.id)
     const files = this.#number("SELECT count(*) AS n FROM files WHERE link_id = ?", link.id)
     if (files + ofLink.length >= this.limits.filesPerLink) throw new Refusal("quota")
     const linkBytes = this.#number("SELECT coalesce(sum(size), 0) AS n FROM files WHERE link_id = ?", link.id)
     if (linkBytes + total(ofLink) + size > this.limits.bytesPerLink) throw new Refusal("quota")
-    const formBytes = this.#number("SELECT coalesce(sum(size), 0) AS n FROM files WHERE form_id = ?", link.form_id)
+    const formBytes = this.#number("SELECT coalesce(sum(size), 0) AS n FROM files WHERE form_id = ? AND link_id IS NOT NULL", link.form_id)
     const ofForm = open.filter((upload) => upload.formId === link.form_id)
     if (formBytes + total(ofForm) + size > this.limits.bytesPerForm) throw new Refusal("quota")
     this.#checkRoom(link.credential_id, size)
@@ -483,12 +560,11 @@ export class Store {
   /** The room of a firm and of the volume. An answer does not ask for it, so an answer is never refused for room. */
   #checkRoom(credentialId: string, size: number): void {
     const stored =
-      this.#number("SELECT coalesce(sum(bytes), 0) AS n FROM forms WHERE credential_id = ?", credentialId) +
       this.#number("SELECT coalesce(sum(size), 0) AS n FROM files WHERE credential_id = ?", credentialId) +
-      total([...this.#uploads].filter((upload) => upload.credentialId === credentialId))
+      total([...this.#bodies].filter((upload) => upload.credentialId === credentialId))
     if (stored + size > this.limits.bytesPerCredential) throw new Refusal("quota")
     const { bavail, bsize } = statfsSync(this.#folder)
-    if (bavail * bsize - total([...this.#uploads]) - size < this.limits.freeBytes) throw new Refusal("relay_full")
+    if (bavail * bsize - total([...this.#bodies]) - size < this.limits.freeBytes) throw new Refusal("relay_full")
   }
 
   removeUpload(link: Link, fileId: string): void {
@@ -496,6 +572,10 @@ export class Store {
       this.#openLink(link.id)
       this.#dropFiles("link_id = ? AND id = ?", link.id, fileId)
     })
+  }
+
+  receiveAnswer(size: number, content: Readable): Promise<string> {
+    return this.#receiveText({}, size, content)
   }
 
   /** Refuse a link that can send no answer, before its body arrives. The link that answered may repeat its answer. */
@@ -514,14 +594,15 @@ export class Store {
       const uploaded = this.#all<FileRow>("SELECT id FROM files WHERE link_id = ?", link.id).map((file) => file.id)
       if (files.some((id) => !uploaded.includes(id))) throw new Refusal("file_missing")
       this.#run(
-        `UPDATE forms SET state = 'answered', answered_at = ?, answered_link = ?, answer_hash = ?, answer = ?, bytes = bytes + ? WHERE id = ?`,
-        ...[this.#now(), link.id, hash, answer, answer.length, link.form_id],
+        "UPDATE forms SET state = 'answered', answered_at = ?, answered_link = ?, answer_hash = ? WHERE id = ?",
+        ...[this.#now(), link.id, hash, link.form_id],
       )
       this.#addEvent(link, "answered")
       this.#dropFiles(
-        "form_id = ? AND NOT (link_id = ? AND id IN (SELECT value FROM json_each(?)))",
+        "form_id = ? AND link_id IS NOT NULL AND NOT (link_id = ? AND id IN (SELECT value FROM json_each(?)))",
         ...[link.form_id, link.id, JSON.stringify(files)],
       )
+      this.#keep(answer, { credentialId: link.credential_id, formId: link.form_id, linkId: link.id }, "answer")
       return this.#answeredView(this.#link(link.id)!)
     })
   }
@@ -536,7 +617,7 @@ export class Store {
     const clockJumped = this.#clockJumped()
     const deleted = clockJumped ? { forms: 0, files: 0, answersLost: 0 } : this.#change(() => this.#deleteOld())
     const known = new Set(this.#all<FileRow>("SELECT stored_as FROM files").map((file) => file.stored_as))
-    for (const upload of this.#uploads) known.add(upload.storedAs)
+    for (const upload of this.#bodies) known.add(upload.storedAs)
     const lost = readdirSync(this.#folder).filter((name) => !known.has(name))
     this.#deleteFromDisk(lost)
     return { ...deleted, files: deleted.files + lost.length, clockJumped }
@@ -561,10 +642,14 @@ export class Store {
     )
     const old = this.#dropFiles("form_id IN (SELECT id FROM forms WHERE delete_at <= ?)", now)
     const unused = this.#dropFiles(
-      "created_at <= ? AND form_id IN (SELECT id FROM forms WHERE state = 'open')",
+      "link_id IS NOT NULL AND created_at <= ? AND form_id IN (SELECT id FROM forms WHERE state = 'open')",
       now - this.limits.uploadHours * HOUR,
     )
-    this.#run("DELETE FROM events WHERE form_id IN (SELECT id FROM forms WHERE delete_at <= ?)", now)
+    // A firm can use an id again after its form is deleted. The event "expired" of the first form stays.
+    this.#run(
+      "DELETE FROM events WHERE type <> 'expired' AND (credential_id, form_id) IN (SELECT credential_id, id FROM forms WHERE delete_at <= ?)",
+      now,
+    )
     this.#run("DELETE FROM events WHERE type = 'expired' AND at <= ?", now - this.limits.expiredEventDays * DAY)
     const forms = this.#run("DELETE FROM forms WHERE delete_at <= ?", now)
     for (const answer of answers) this.#addEvent(answer, "expired")
@@ -633,4 +718,4 @@ export class Store {
   }
 }
 
-const total = (uploads: OpenUpload[]) => uploads.reduce((sum, upload) => sum + upload.size, 0)
+const total = (bodies: OpenBody[]) => bodies.reduce((sum, body) => sum + body.size, 0)

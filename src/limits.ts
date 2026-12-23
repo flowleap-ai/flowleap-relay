@@ -26,9 +26,6 @@ export const DEFAULT_LIMITS = {
   /** An upload that no answer took is deleted after this time. */
   uploadHours: 24,
   eventsPerPage: 200,
-  /** The JSON bodies in memory at the same time: of all callers, and of the firm and the links of one credential. */
-  memoryBytes: 64 * MB,
-  memoryPerCredential: 16 * MB,
   /** The limits of rate are for one minute. */
   requestsPerAddress: 300,
   failuresPerAddress: 20,
@@ -36,7 +33,7 @@ export const DEFAULT_LIMITS = {
   postsPerCredential: 120,
   /** A connection that sends nothing for this time is closed. */
   idleSeconds: 30,
-  /** A request that takes longer is closed: 25 MB at 250 kbit/s takes 14 minutes. */
+  /** A call that takes longer in one of its directions is closed: 25 MB at 250 kbit/s takes 14 minutes. */
   requestSeconds: 900,
 }
 
