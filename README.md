@@ -135,8 +135,8 @@ Measured on an Apple laptop with Node 26: 32 uploads of 25 MB at the same time a
 
 | Network | A form with a small logo can be read after | With a logo of 100 kB |
 |---|---|---|
-| 3G: 400 ms, 400 kbit/s | 3.3 s | 6.0 s |
-| Slow 4G: 150 ms, 1.6 Mbit/s | 1.3 s | 2.0 s |
+| 3G: 400 ms, 400 kbit/s | 3.4 s | 6.1 s |
+| Slow 4G: 150 ms, 1.6 Mbit/s | 1.4 s | 2.1 s |
 
 The time for TLS and for the name of the host comes on top. A file of 25 MB adds at most about 50 MB to the memory of the script. Nine such files add about the same, because the page seals one file at a time.
 
