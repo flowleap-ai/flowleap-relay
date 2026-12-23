@@ -6,6 +6,8 @@ The firm server takes no connection from the internet. It posts a form to the re
 
 - [PROTOCOL.md](PROTOCOL.md): the calls, the keys, the formats, and what the relay sees and deletes.
 - `src/crypto`: the crypto for both sides, for Node and for a browser.
+- `src/form`: what a form can hold, with its check. The firm server and the page use the same check.
+- `src/page`: the page that the person sees. It is plain TypeScript, with no package.
 
 ## Run your own relay
 
@@ -29,6 +31,8 @@ You need a host with Docker, a domain name, and a proxy that ends TLS. The relay
    ```
 
    Caddy writes no access log unless you ask for it. Turn the access log off in another proxy: it has the network addresses of the persons and the ids of the forms.
+
+   Another proxy can have a small limit for a body: allow 27 MB. It must not add a script to a page or change its headers.
 
 3. Check it.
 
@@ -86,6 +90,18 @@ Each other limit in [src/limits.ts](src/limits.ts) has its variable in the same 
 - **An old copy of the volume.** It opens again the forms and links that a firm withdrew after the copy was made. A firm server closes them again by itself, but only with its next daily check (PROTOCOL.md, rule 11). So tell the firms at once. No answer that the copy has is hidden from its firm. Answers that came after the copy are lost.
 - **An update.** Build the new image and start it on the same volume. A form, a file and an answer that are stored stay. An upload that is open at that moment is sent again by the person.
 
+## Compare the page with the source
+
+There is no build. The relay sends the files of `src/page`, `src/form` and `src/crypto` as they are here, and only puts spaces in the place of the types. So the line 40 in the browser is the line 40 here. Get the source of the version that the relay runs, and compare:
+
+```sh
+node scripts/compare.ts https://relay.example.com
+```
+
+It needs Node and no package. It names each file as `same` or `DIFFERS`, also the rules for the browser (the headers), and ends with 1 when something differs. Node 22.18, 24 and 26 give the same bytes.
+
+This shows what the relay sent to you at that moment. A relay that attacks can send another page to another person. To check one visit, compare the files in the developer tools of that browser.
+
 ## The limit of the encryption
 
 The relay cannot read what it stores. But the relay also serves the page that opens the form in the browser. A person who controls the relay can serve a changed page, and that page can read the secret of the link and the answer. The open source, a relay of your own and the strict rules of the page make this harder and easier to find. They do not make it impossible.
@@ -94,13 +110,29 @@ A person who gets the link can open the form and can answer it, so an answer pro
 
 ## Work on the code
 
-Node 22.18 or later. `npm ci`, then `npx playwright install chromium` for the test in a browser.
+Node 22.18 or later. `npm ci`, then `npx playwright install chromium webkit firefox` for the tests in a browser.
 
 | Command | What it does |
 |---|---|
 | `npm run check` | The format, the types, the tests and the coverage |
 | `npm run format` | Formats the files |
-| `npm run measure` | Measures the memory and the times on this machine |
+| `npm run measure` | Measures the memory and the times of the relay on this machine |
+| `npm run measure:page` | Measures the time until a form can be read, and the memory of the browser |
+| `npm run pictures <folder>` | Makes a picture of each state of the page |
+| `npm run compare <address>` | Compares the page of a relay with this source |
 | `RELAY_DATA=./data npm start` | Starts a relay on 127.0.0.1:8787 |
 
 Measured on an Apple laptop with Node 26: 32 uploads of 25 MB at the same time add about 70 MB of memory. With 10,000 stored forms, a post takes about 19 ms and a poll about 2 ms. With 200 forms it is 15 ms and 2 ms.
+
+**The coverage.** Each line and branch of the server, the crypto and the form must run in the tests in Node. The page runs in Chromium, WebKit and Firefox. In Chromium the tests count which code of `src/page` ran, and they fail when a line has code that never ran.
+
+**The page, measured** in Chromium with the size of a phone and a processor that is 4 times slower. The page has 17 files, 31 kB with gzip.
+
+| Network | A form with a small logo can be read after | With a logo of 100 kB |
+|---|---|---|
+| 3G: 400 ms, 400 kbit/s | 3.3 s | 6.0 s |
+| Slow 4G: 150 ms, 1.6 Mbit/s | 1.3 s | 2.0 s |
+
+The time for TLS and for the name of the host comes on top. A file of 25 MB adds at most about 50 MB to the memory of the script. Nine such files add about the same, because the page seals one file at a time.
+
+The page needs a browser from about spring 2022: Safari 15.4, or a Chrome, Edge or Firefox of that time. An older one says so to the person.

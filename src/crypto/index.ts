@@ -2,6 +2,7 @@
 // package. PROTOCOL.md says who holds which key. The relay itself uses only `sealedFileSize`.
 import { type Bytes, concat, fromBase64url, toBase64url } from "./bytes.ts"
 import { checkVersion, derive, label, openBox, pack, sealBox, unpack, VERSION } from "./box.ts"
+import type { FormContent } from "../form/index.ts"
 import * as hpke from "./hpke.ts"
 import { checkAnswer, checkForm, checkNotice } from "./shapes.ts"
 
@@ -27,7 +28,7 @@ export type Notice = { answeredBy: string; writeTo: string }
 export type FileEntry = { id: Id; key: string; name: string; type: string; size: number }
 
 /** `endsAt` is the end date as the firm wrote it. The end date that the relay gives is only the word of the relay. */
-export type OpenedForm = { firmPublicKey: string; endsAt: string; content: unknown }
+export type OpenedForm = { firmPublicKey: string; endsAt: string; content: FormContent }
 
 export type Answer = { values: Record<string, unknown>; files: FileEntry[] }
 
@@ -75,7 +76,7 @@ export async function sealForm(input: {
   firmPublicKey: string
   /** The same ISO time as in the post to the relay. */
   endsAt: string
-  content: unknown
+  content: FormContent
   recipients: { notice: Notice }[]
 }): Promise<{ form: Bytes; links: SealedLink[] }> {
   const { formId, firmPublicKey, endsAt, content, recipients } = input

@@ -31,6 +31,24 @@ Each sealed value starts with one byte, the version `1`. Each one has associated
 - The SHA-256 of the form in the key of a link stops a holder of one link from making another form for a second holder.
 - `files` in the answer has the id, the key, the name, the type and the size of each file. The relay sees only the id and the sealed size.
 
+## The content of a form
+
+`content` has its own schema with its own version, in `src/form/index.ts` (`@flowleap/relay/form`). `sealForm` and `openForm` check it with `checkContent`, so a firm cannot seal a form that the page would refuse. Only the known fields go through. The content has no HTML.
+
+| Field | What it is |
+|---|---|
+| `version` | `1`. A page refuses another number. So the relay gets a new version first, then the firm servers use it |
+| `language` | `en`, `de` or `fr`, for the words of the page itself |
+| `letterhead` | `name`, `address` (a line for each line), `font` (`sans` or `serif`) and `logo`: null, or `{ type, data }` with a PNG or a JPEG as base64url, at most 512 kB and 16 million pixels. The check reads the bytes, not only the type |
+| `title`, `from` | The title of the form, and the person of the firm who asks |
+| `blocks` | The cover note and the questions in one list, in the order of the text: `paragraph`, `heading` (level 1 to 3), `list`, `question` |
+| `fileBytes` | The largest file that the firm takes |
+
+- Words are a list of `{ text, bold?, italic?, link? }`. A line break in a paragraph is `\n`. A link goes only to `http` or `https`, with no user name in it.
+- A question is `{ id, kind, label, required }`; a `choice` also has `options` (`{ id, label }`) and `multiple`. An id has 1 to 64 letters, digits, `-` or `_`, and starts with a letter or a digit. A form has at most 50 questions, and each id is there once.
+- `values` in the answer has one entry for each question, under its id. A `choice` gives a list of the ids of options, also when only one is allowed. A `text` gives the words, at most 5,000 letters. A `date` gives `YYYY-MM-DD`. A `file` gives a list of ids of `files`. No answer is `null`.
+- `problemOf(question, value)` says what is wrong with a value. The page asks it before it sends. The firm server asks it again, because any program with the link can send an answer. It must also check that each file id is in `files`, and that no entry is without a question.
+
 ## The calls
 
 All paths start with `/v1`. Bodies are JSON, and bytes in JSON are base64url. The sealed form, the sealed answer and each sealed file come back as raw bytes (`application/octet-stream`). Each request with a body needs `Content-Length`. A connection carries one call at a time: a call that arrives before the last one ended closes the connection. The connection closes after each reply of raw bytes. A call that takes longer than 15 minutes in one direction is closed. A body with a field that is not in this list is refused. An error is `{ "error": "<code>" }`.
@@ -83,6 +101,8 @@ A form of another firm gives 404 `not_found`, as a form that does not exist.
 11. An old copy of the volume opens again what you withdrew, and does not know your last forms and confirmations. So repeat the last calls once a day, and after each `unknown_place`, for each form until 7 days after its end: the `PUT` of an open form, then the `DELETE` of each withdrawn form and link, and the `confirm` of each answer that you have. On the right volume they change nothing. When a `confirm` gives `not_answered`, the form is open again: withdraw it. When a `DELETE` gives `answered`, a person answered a form that you withdrew: fetch the answer and ask a person of the firm.
 
 ### The page of the person
+
+The relay serves the page at `/f/<form id>`, also for an address that is cut, and its files under `/src/`.
 
 Header: `Authorization: Bearer <token of the link>`. All calls go to the origin of the page; the relay sends no CORS header.
 

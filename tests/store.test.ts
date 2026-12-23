@@ -8,6 +8,7 @@ import { fromBase64url, linkToken } from "../src/crypto/index.ts"
 import { DEFAULT_LIMITS } from "../src/limits.ts"
 import { startRelay } from "../src/server.ts"
 import { Store } from "../src/store.ts"
+import { note } from "./support/content.ts"
 import { confirm, DAY, holds, Person, type TestRelay, testRelay, wholeStore } from "./support/relay.ts"
 
 const WORDS = {
@@ -34,7 +35,7 @@ function found(store: Buffer, words: string | Uint8Array): boolean {
 
 async function markedJourney(relay: TestRelay) {
   const firm = relay.firm()
-  const sent = await firm.send({ content: { note: WORDS.question, firm: WORDS.firm }, names: [WORDS.person, "Second"] })
+  const sent = await firm.send({ content: note(WORDS.question, { from: WORDS.firm }), names: [WORDS.person, "Second"] })
   const anna = new Person(relay.url, sent, 0)
   await anna.call("GET", "")
   const upload = await anna.upload(WORDS.file, WORDS.fileName)

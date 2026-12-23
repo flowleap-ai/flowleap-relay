@@ -11,6 +11,10 @@
     "./crypto": {
       "types": "./dist/crypto/index.d.ts",
       "default": "./dist/crypto/index.js"
+    },
+    "./form": {
+      "types": "./dist/form/index.d.ts",
+      "default": "./dist/form/index.js"
     }
   },
   "files": [
@@ -24,7 +28,10 @@
     "types": "tsc -p tsconfig.json && tsc -p tsconfig.browser.json",
     "test": "node scripts/test.ts",
     "check": "biome format && npm run types && npm test",
-    "measure": "node scripts/measure.ts"
+    "measure": "node scripts/measure.ts",
+    "compare": "node scripts/compare.ts",
+    "measure:page": "node scripts/measurePage.ts",
+    "pictures": "node scripts/pictures.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.8",

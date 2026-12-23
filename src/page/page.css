@@ -1,0 +1,538 @@
+/* The paper of the firm. The measures are those of Tally's public form: a column of 700 px, no card, 12 px from a label to its field, 32 px
+   from a field to the next label, and fields of 36 px. On a phone a choice and the button are 48 px high, for a finger. */
+:root {
+  color-scheme: light dark;
+  --paper: #ffffff;
+  --ink: #1d1d1f;
+  --soft: #4a4a4f;
+  --quiet: #6b6b70;
+  --line: #e6e6ea;
+  --edge: #85858b;
+  --accent: #1f3a5f;
+  --on-accent: #ffffff;
+  --chosen: #eef2f8;
+  --wrong: #b3261e;
+  --field: #ffffff;
+  --ring: 0 1px 1px rgb(0 0 0 / 0.12), 0 0 0 1px rgb(61 59 53 / 0.3), 0 2px 5px rgb(61 59 53 / 0.08);
+  --sans: -apple-system, system-ui, "Segoe UI", Roboto, "Noto Sans", sans-serif;
+  --firm: var(--sans);
+}
+:root[data-font="serif"] {
+  --firm: Georgia, "Noto Serif", "Times New Roman", serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #1b1b1d;
+    --ink: #f3f3f5;
+    --soft: #cfcfd4;
+    --quiet: #a0a0a7;
+    --line: #38383c;
+    --edge: #8f8f96;
+    --accent: #a9c4e8;
+    --on-accent: #14243a;
+    --chosen: #26303e;
+    --wrong: #ff9b92;
+    --field: #252528;
+    --ring: 0 0 0 1px rgb(255 255 255 / 0.28);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+html {
+  background: var(--paper);
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+body {
+  margin: 0;
+  color: var(--ink);
+  font: 16px / 24px var(--sans);
+  overflow-wrap: anywhere;
+}
+#page {
+  max-width: 750px;
+  margin: 0 auto;
+  padding: 32px 25px 64px;
+}
+p,
+h1,
+h2,
+h3,
+h4 {
+  margin: 0;
+}
+a {
+  color: var(--accent);
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+[tabindex="-1"]:focus {
+  outline: none;
+}
+
+.letterhead {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 32px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+.logo {
+  flex: none;
+  width: auto;
+  max-width: 160px;
+  height: 40px;
+  object-fit: contain;
+}
+.sender {
+  min-width: 0;
+}
+.firm {
+  font: 600 16px / 20px var(--firm);
+}
+.address {
+  color: var(--quiet);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+h1 {
+  font: 600 24px / 32px var(--firm);
+}
+.about {
+  margin: 6px 0 20px;
+  color: var(--quiet);
+  font-size: 13px;
+  line-height: 18px;
+}
+h2 {
+  hyphens: auto;
+  margin: 28px 0 8px;
+  font: 600 18px / 26px var(--firm);
+}
+h3 {
+  margin: 24px 0 8px;
+  font: 600 16px / 24px var(--firm);
+}
+h4 {
+  margin: 20px 0 4px;
+  font: 600 16px / 24px var(--sans);
+}
+.note {
+  margin: 0 0 12px;
+  color: var(--soft);
+  white-space: pre-line;
+}
+ul.note,
+ol.note {
+  padding-inline-start: 24px;
+  white-space: normal;
+}
+.note strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.form,
+.question {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.question {
+  margin-top: 32px;
+}
+.question + .note {
+  margin-top: 32px;
+}
+.label {
+  display: block;
+  width: 100%;
+  margin-bottom: 12px;
+  padding: 0;
+  font-size: 20px;
+  font-weight: 600;
+  line-height: 25px;
+}
+.required {
+  color: var(--wrong);
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.hint {
+  margin: -8px 0 12px;
+  color: var(--quiet);
+  font-size: 14px;
+  line-height: 20px;
+}
+
+.options {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.option {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 30px;
+  color: var(--soft);
+  line-height: 20px;
+  cursor: pointer;
+}
+.option span {
+  min-width: 0;
+}
+.option:has(:checked) {
+  color: var(--ink);
+}
+.option input {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+  border-radius: 50%;
+  background: var(--field);
+  box-shadow: inset 0 0 0 1.5px var(--edge);
+  appearance: none;
+  -webkit-appearance: none;
+  cursor: pointer;
+}
+.option input:checked {
+  box-shadow: inset 0 0 0 6px var(--accent);
+}
+.option input[type="checkbox"] {
+  border-radius: 5px;
+}
+.option input[type="checkbox"]:checked {
+  display: grid;
+  place-items: center;
+  background: var(--accent);
+  box-shadow: none;
+}
+.option input[type="checkbox"]:checked::before {
+  width: 10px;
+  height: 5px;
+  border: solid var(--on-accent);
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+  content: "";
+}
+[data-wrong] .option input:not(:checked) {
+  box-shadow: inset 0 0 0 1.5px var(--wrong);
+}
+
+button {
+  font: 500 15px / 20px var(--sans);
+  cursor: pointer;
+}
+.clear {
+  margin-top: 8px;
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: var(--quiet);
+  font-size: 14px;
+  text-decoration: underline;
+}
+
+.field {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  height: 36px;
+  margin: 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--field);
+  box-shadow: var(--ring);
+  color: var(--ink);
+  font: 16px / 22px var(--sans);
+  appearance: none;
+  -webkit-appearance: none;
+}
+textarea.field {
+  height: auto;
+  min-height: 96px;
+  max-height: 60vh;
+  padding: 10px;
+  resize: vertical;
+  field-sizing: content;
+}
+.field::placeholder {
+  color: var(--quiet);
+  opacity: 1;
+}
+/* Safari on a phone puts the date in the middle. */
+.field::-webkit-date-and-time-value {
+  text-align: start;
+}
+.field:focus-visible {
+  outline-offset: 0;
+}
+.field[data-wrong] {
+  box-shadow: 0 0 0 1.5px var(--wrong);
+}
+
+.unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  opacity: 0;
+}
+.zone {
+  display: block;
+  padding: 20px;
+  border: 1px dashed var(--edge);
+  border-radius: 8px;
+  color: var(--soft);
+  font-size: 15px;
+  line-height: 22px;
+  text-align: center;
+  cursor: pointer;
+}
+.zone small {
+  display: block;
+  color: var(--quiet);
+  font-size: 13px;
+}
+.zone[data-over] {
+  border-color: var(--accent);
+  background: var(--chosen);
+}
+.unseen:focus-visible + .zone {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+.unseen[data-wrong] + .zone {
+  border-color: var(--wrong);
+}
+.files {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.file {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 48px;
+  margin-top: 8px;
+  padding: 2px 2px 2px 12px;
+  border-radius: 8px;
+  box-shadow: 0 0 0 1px var(--line);
+  font-size: 14px;
+  line-height: 20px;
+}
+.name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.size {
+  flex: none;
+  color: var(--quiet);
+  font-size: 13px;
+}
+.remove {
+  position: relative;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: none;
+  color: var(--quiet);
+}
+.remove::before,
+.remove::after {
+  position: absolute;
+  top: calc(50% - 0.75px);
+  left: calc(50% - 7px);
+  width: 14px;
+  height: 1.5px;
+  background: currentcolor;
+  transform: rotate(45deg);
+  content: "";
+}
+.remove::after {
+  transform: rotate(-45deg);
+}
+
+.complaint {
+  color: var(--wrong);
+  font-size: 14px;
+  line-height: 20px;
+}
+.complaint:not(:empty) {
+  margin-top: 8px;
+}
+
+.end {
+  margin-top: 32px;
+}
+.end .complaint:not(:empty) {
+  margin: 0 0 12px;
+}
+.send {
+  height: 36px;
+  padding: 0 13.5px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+}
+.again {
+  height: 36px;
+  padding: 0 13.5px;
+  border: 0;
+  border-radius: 8px;
+  background: var(--field);
+  box-shadow: var(--ring);
+  color: var(--ink);
+}
+.small {
+  margin-top: 12px;
+  color: var(--quiet);
+  font-size: 13px;
+  line-height: 19px;
+}
+.small:empty {
+  display: none;
+}
+.small + .small {
+  margin-top: 4px;
+}
+.form:disabled {
+  opacity: 0.55;
+}
+.stage {
+  font-weight: 500;
+}
+progress {
+  display: block;
+  width: 100%;
+  height: 6px;
+  margin: 12px 0;
+  accent-color: var(--accent);
+}
+
+.message {
+  max-width: 560px;
+  padding: 8px 0;
+}
+.message p {
+  margin-top: 12px;
+  color: var(--soft);
+}
+.message .again {
+  margin-top: 20px;
+}
+body > noscript .message,
+p.message {
+  margin: 0 auto;
+  padding: 24px 25px;
+}
+
+/* The shape of a letter while the form loads. */
+.wait {
+  animation: wait 0s 0.3s both;
+}
+.wait i {
+  display: block;
+  width: 100%;
+  height: 16px;
+  margin-bottom: 16px;
+  border-radius: 4px;
+  background: var(--line);
+}
+.wait i:first-child {
+  width: 45%;
+  height: 24px;
+  margin-bottom: 48px;
+}
+.wait i:last-child {
+  width: 70%;
+}
+@keyframes wait {
+  from {
+    visibility: hidden;
+  }
+}
+
+@media (max-width: 758px) {
+  #page {
+    padding: 24px 25px 56px;
+  }
+  .logo {
+    max-width: 104px;
+  }
+  .label {
+    font-size: 18px;
+  }
+  .option {
+    min-height: 48px;
+    padding: 8px 14px;
+    border-radius: 10px;
+    box-shadow: 0 0 0 1px var(--line);
+  }
+  .option:has(:checked) {
+    background: var(--chosen);
+    box-shadow: 0 0 0 1.5px var(--accent);
+  }
+  .clear {
+    min-height: 44px;
+    margin-top: 0;
+  }
+  .send,
+  .again {
+    width: 100%;
+    height: 48px;
+    font-size: 16px;
+  }
+}
+
+/* A logo is made for white paper. */
+@media (prefers-color-scheme: dark) {
+  .logo {
+    height: 48px;
+    padding: 4px;
+    border-radius: 6px;
+    background: #ffffff;
+  }
+}
+@media (scripting: none) {
+  .wait {
+    display: none;
+  }
+}
+@media (forced-colors: active) {
+  .option input {
+    appearance: auto;
+    -webkit-appearance: auto;
+  }
+  .option input[type="checkbox"]:checked::before {
+    content: none;
+  }
+  .field,
+  .file,
+  .send,
+  .again {
+    border: 1px solid;
+  }
+}
