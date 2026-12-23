@@ -886,7 +886,8 @@ for (const engine of [chromium, webkit, firefox])
       const words = await page.locator("main").innerText()
       assert.match(words, /Your own answers were not sent/)
       assert.doesNotMatch(words, /You can copy|write to/)
-      assert.equal(await isWarned(page), "none")
+      // Not with isWarned: it closes the tab, and the count of the code that ran goes with it.
+      assert.ok(await page.evaluate(() => dispatchEvent(new Event("beforeunload", { cancelable: true }))))
     })
 
     test("a word of success needs the reply of the relay itself", async (t) => {
