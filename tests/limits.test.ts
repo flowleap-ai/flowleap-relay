@@ -1,14 +1,15 @@
 import assert from "node:assert/strict"
-import { readdirSync } from "node:fs"
+import { readdirSync, statfsSync, statSync } from "node:fs"
+import { Agent, request } from "node:http"
 import { once } from "node:events"
 import { connect } from "node:net"
 import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
-import { test } from "node:test"
+import { type TestContext, test } from "node:test"
 import { setTimeout as wait } from "node:timers/promises"
 import { linkToken, newId, sealedFileSize, toBase64url } from "../src/crypto/index.ts"
-import { DEFAULT_LIMITS, limitsFrom } from "../src/limits.ts"
-import { halfRequest, Person, type SentForm, type TestRelay, testRelay } from "./support/relay.ts"
+import { DEFAULT_LIMITS, type Limits, limitsFrom } from "../src/limits.ts"
+import { confirm, halfRequest, Person, type SentForm, type TestRelay, testRelay } from "./support/relay.ts"
 
 /** The uploads and the bodies that are arriving: all files but the forms and the answers. */
 function stored(relay: TestRelay): number {
@@ -88,21 +89,130 @@ test("a repeated upload needs no room, and writes nothing to the disk", async (t
 })
 
 test("the forms and the bytes of one credential, and the answer always has room", async (t) => {
-  const relay = await testRelay(t, { formsPerCredential: 2, bytesPerCredential: 15_000 })
+  const relay = await testRelay(t, { formsPerCredential: 2, bytesPerCredential: 55_000, answerBytes: 13_000 })
   const firm = relay.firm()
   const sent = await firm.send()
   await firm.send()
   const third = await firm.seal()
   assert.deepEqual(await firm.call("PUT", `/forms/${third.formId}`, third.post), { status: 413, body: { error: "quota" } })
   const anna = new Person(relay.url, sent, 0)
-  assert.equal((await anna.call("PUT", `/files/${newId()}`, blob(7000))).status, 413)
+  assert.equal((await anna.call("PUT", `/files/${newId()}`, blob(30_000))).status, 413)
   assert.equal((await anna.answer({ q1: "x".repeat(9000) })).status, 200)
   assert.equal((await relay.firm().call("PUT", `/forms/${third.formId}`, third.post)).status, 201, "another firm has its own room")
-  const large = await testRelay(t, { bytesPerCredential: 8000 })
+  const large = await testRelay(t, { bytesPerCredential: 8000, answerBytes: 100 })
   const other = large.firm()
   await other.send()
   const second = await other.seal()
   assert.equal((await other.call("PUT", `/forms/${second.formId}`, second.post)).status, 413, "bytes of the credential")
+})
+
+test("an accepted form always has room for its answer, and the answers do not pass the room of the firm", async (t) => {
+  const answerBytes = 40_000
+  const relay = await testRelay(t, { answerBytes, bytesPerCredential: 200_000 })
+  const firm = relay.firm()
+  const accepted: SentForm[] = []
+  for (;;) {
+    const sent = await firm.seal()
+    const { status } = await firm.call("PUT", `/forms/${sent.formId}`, sent.post)
+    if (status === 413) break
+    accepted.push(sent)
+  }
+  assert.equal(accepted.length, 4)
+  for (const sent of accepted) {
+    const answer = { answer: toBase64url(new Uint8Array(answerBytes)), files: [] }
+    assert.equal((await new Person(relay.url, sent, 0).call("POST", "/answer", answer)).status, 200)
+  }
+  const sizes = readdirSync(join(relay.data, "files")).map((name) => statSync(join(relay.data, "files", name)).size)
+  const all = sizes.reduce((sum, size) => sum + size, 0)
+  assert.ok(all > 4 * answerBytes && all <= 200_000, String(all))
+  await confirm(firm, accepted[0]!)
+  await firm.send()
+})
+
+/** Limits that leave only the free space of the volume, and that space. */
+async function volume(t: TestContext, limits: Partial<Limits> = {}) {
+  const relay = await testRelay(t, { freeBytes: 0, bytesPerCredential: 1e15, bytesPerForm: 1e15, bytesPerLink: 1e15, ...limits })
+  const { bavail, bsize } = statfsSync(relay.data)
+  return { relay, firm: relay.firm(), free: bavail * bsize }
+}
+const full = { status: 503, body: { error: "relay_full" } }
+
+test("the volume keeps the room of one answer for each open form of all firms", async (t) => {
+  const { relay, firm, free } = await volume(t)
+  relay.store.limits.answerBytes = Math.floor(free * 0.4)
+  const [first] = [await firm.send(), await relay.firm().send()]
+  const third = await firm.seal()
+  assert.deepEqual(await firm.call("PUT", `/forms/${third.formId}`, third.post), full)
+  await firm.call("DELETE", `/forms/${first.formId}`)
+  assert.equal((await firm.call("PUT", `/forms/${third.formId}`, third.post)).status, 201)
+})
+
+test("a body that is still open takes its room: on the volume and in the room of the firm", async (t) => {
+  const { relay, firm, free } = await volume(t, { fileBytes: 1e15 })
+  const most = Math.floor(free * 0.6)
+  const sent = await firm.send()
+  const route = () => `PUT /v1/link/files/${newId()}`
+  const upload = await halfRequest(relay.url, await tokenOf(sent), route(), { length: most, send: 10 })
+  await wait(50)
+  const second = await halfRequest(relay.url, await tokenOf(sent, 1), route(), { length: most, send: 10 })
+  assert.match(String(await Promise.race([second.reply, wait(1000, "accepted")])), /^HTTP\/1.1 503/)
+  upload.socket.destroy()
+
+  relay.store.limits.answerBytes = 1000
+  relay.store.limits.bytesPerCredential = 20_000
+  const other = relay.firm()
+  const [open, next] = [await other.seal(), await other.seal()]
+  const post = await halfRequest(relay.url, other.credential, `PUT /v1/forms/${open.formId}`, { length: 14_000, send: 10 })
+  await wait(50)
+  assert.equal((await other.call("PUT", `/forms/${next.formId}`, next.post)).status, 413)
+  post.socket.destroy()
+  await wait(50)
+  assert.equal((await other.call("PUT", `/forms/${next.formId}`, next.post)).status, 201)
+})
+
+test("the last free space is for a confirmation and a withdrawal, which make room", async (t) => {
+  const relay = await testRelay(t)
+  const firm = relay.firm()
+  const [answered, open, last] = [await firm.send(), await firm.send(), await firm.send()]
+  await new Person(relay.url, answered, 0).answer({ q1: "a" })
+  Object.assign(relay.store.limits, { lastBytes: Number.MAX_SAFE_INTEGER })
+  assert.deepEqual(await new Person(relay.url, open, 0).answer({ q1: "a" }), full)
+  assert.equal((await confirm(firm, answered)).status, 200)
+  assert.equal((await firm.call("DELETE", `/forms/${open.formId}/links/${open.links[0]!.id}`)).status, 200)
+  assert.equal((await firm.call("DELETE", `/forms/${last.formId}`)).status, 200)
+})
+
+test("the sweep does not touch an answer that is still arriving", async (t) => {
+  const relay = await testRelay(t)
+  const sent = await relay.firm().send()
+  const text = JSON.stringify(await new Person(relay.url, sent, 0).seal({ q1: "a" }))
+  const { socket, reply } = await halfRequest(relay.url, await tokenOf(sent), ANSWER, { length: text.length })
+  socket.write(text.slice(0, 100))
+  while (stored(relay) === 0) await wait(5)
+  relay.store.sweep()
+  assert.equal(stored(relay), 1)
+  socket.write(text.slice(100))
+  assert.match(await reply, /^HTTP\/1.1 200/)
+})
+
+test("a caller that uses its connection again at once gets each reply", async (t) => {
+  const relay = await testRelay(t, { requestsPerAddress: 10_000 })
+  const firm = relay.firm()
+  const sent = await firm.send()
+  const agent = new Agent({ keepAlive: true, maxSockets: 1 })
+  t.after(() => agent.destroy())
+  const get = (path: string, bearer: string) =>
+    new Promise<number>((done, fail) => {
+      const call = request(`${relay.url}${path}`, { agent, headers: { authorization: `Bearer ${bearer}` } }, (reply) => {
+        reply.resume().on("error", fail)
+        reply.on("end", () => done(reply.statusCode!))
+      })
+      call.on("error", fail).end()
+    })
+  const token = await tokenOf(sent)
+  // Both wait for the one connection, so the second goes on it in the moment when the first has its last byte.
+  for (let round = 0; round < 200; round++)
+    assert.deepEqual(await Promise.all([get("/v1/link/form", token), get("/v1/events", firm.credential)]), [200, 200], `round ${round}`)
 })
 
 test("a full disk refuses new forms and files, and still takes the answer", async (t) => {
@@ -113,8 +223,8 @@ test("a full disk refuses new forms and files, and still takes the answer", asyn
   relay.store.limits.freeBytes = Number.MAX_SAFE_INTEGER
   const anna = new Person(relay.url, sent, 0)
   const next = await firm.seal()
-  const full = { status: 503, body: { error: "relay_full" } }
   assert.deepEqual(await firm.call("PUT", `/forms/${next.formId}`, next.post), full)
+  assert.deepEqual(await relay.firm().call("PUT", `/forms/${sent.formId}`, sent.post), full, "the id of another firm is no repeat")
   assert.deepEqual(await firm.call("PUT", `/forms/${sent.formId}`, sent.post), { status: 200, body: { state: "open" } }, "a repeat")
   assert.deepEqual(await anna.call("PUT", `/files/${newId()}`, blob(1)), full)
   assert.equal((await anna.answer({ q1: "a" })).status, 200)

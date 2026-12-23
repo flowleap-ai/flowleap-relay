@@ -138,6 +138,14 @@ test("no path of a caller stops the relay", async (t) => {
   }
 })
 
+test("a stop does not wait for the time limit of a download that ended", async (t) => {
+  const data = dataFolder(t)
+  const relay = await start(t, data)
+  assert.equal((await new Person(relay.url, await (await newFirm(data, relay.url)).send(), 0).form()).status, 200)
+  const stopped = stop(relay.child, "SIGTERM")
+  assert.equal(await Promise.race([stopped, wait(5000, "still running")]), 0)
+})
+
 test("a stop lets an open upload end", async (t) => {
   const data = dataFolder(t)
   const relay = await start(t, data)

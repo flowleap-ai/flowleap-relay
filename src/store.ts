@@ -51,7 +51,7 @@ const SCHEMA = `
     answer_hash TEXT
   ) STRICT;
   CREATE INDEX forms_of_credential ON forms (credential_id);
-  CREATE INDEX forms_waiting ON forms (credential_id) WHERE state = 'answered';
+  CREATE INDEX forms_open ON forms (credential_id) WHERE state = 'open';
   CREATE INDEX forms_to_delete ON forms (delete_at);
   CREATE TABLE links (
     id TEXT PRIMARY KEY,
@@ -83,10 +83,13 @@ const SCHEMA = `
     form_id TEXT NOT NULL,
     link_id TEXT NOT NULL,
     at INTEGER NOT NULL,
+    -- 1 while the firm must act on it: until it confirms the answer, and for a lost answer as long as the event is there.
+    waiting INTEGER NOT NULL,
     PRIMARY KEY (credential_id, seq)
   ) STRICT, WITHOUT ROWID;
   CREATE INDEX events_of_form ON events (form_id);
-  CREATE INDEX events_expired ON events (credential_id) WHERE type = 'expired';
+  CREATE INDEX events_expired ON events (at) WHERE type = 'expired';
+  CREATE INDEX events_waiting ON events (credential_id, seq) WHERE waiting = 1;
   CREATE TABLE sweeps (last_at INTEGER NOT NULL) STRICT;
   PRAGMA user_version = 1;
 `
@@ -125,9 +128,9 @@ export type LinkView =
   | { state: "answered"; answeredAt: string; by: "other"; linkId: string; key: string; notice: string }
   | { state: "closed"; endsAt: string }
 
-/** Whose file it is. The body of an answer counts for nobody: it must always have room. */
+/** Whose file it is. The body of an answer counts for nobody: the form has the room of its answer already. */
 type Owner = { credentialId?: string; formId?: string; linkId?: string }
-/** A body that is arriving. */
+/** A body that is arriving, with the room that it takes. */
 type OpenBody = Owner & { storedAs: string; size: number }
 
 const sha256 = (data: Uint8Array | string) => createHash("sha256").update(data)
@@ -256,10 +259,11 @@ export class Store {
     })
   }
 
-  /** The body of a post. A repeated post needs no room. */
+  /** The body of a post. It also takes the room of the answer. A repeated post needs no room. */
   receivePost({ id }: Credential, formId: string, size: number, content: Readable): Promise<string> {
-    if (!this.#get("SELECT 1 FROM forms WHERE id = ? AND credential_id = ?", formId, id)) this.#checkRoom(id, size)
-    return this.#receiveText({ credentialId: id }, size, content)
+    const room = size + this.limits.answerBytes
+    if (!this.#get("SELECT 1 FROM forms WHERE id = ? AND credential_id = ?", formId, id)) this.#checkRoom(id, room)
+    return this.#receiveText({ credentialId: id }, room, content)
   }
 
   post(credential: Credential, formId: string, post: FormPost): { created: boolean; state: State } {
@@ -291,24 +295,22 @@ export class Store {
     })
   }
 
-  events(credentialId: string, after: number) {
+  /**
+   * One page of the events of a firm, or of those that wait for it. An old copy of the volume can give a new event a number that the firm
+   * already saw, so the firm reads what waits from 0 each time. A new event has the highest number, so no page misses it.
+   */
+  events(credentialId: string, after: number, which: "all" | "waiting" = "all") {
     // An old copy of the volume came back. The firm reads again from 0 what the copy knows.
     if (after > this.#number("SELECT last_event AS n FROM credentials WHERE id = ?", credentialId)) throw new Refusal("unknown_place")
     const most = this.limits.eventsPerPage
     const rows = this.#all<{ seq: number; type: string; form_id: string; link_id: string; at: number }>(
-      "SELECT seq, type, form_id, link_id, at FROM events WHERE credential_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+      `SELECT seq, type, form_id, link_id, at FROM events WHERE credential_id = ? AND seq > ?${which === "waiting" ? " AND waiting = 1" : ""} ORDER BY seq LIMIT ?`,
       ...[credentialId, after, most + 1],
     )
     const events = rows.slice(0, most).map(({ seq, type, form_id, link_id, at }) => {
       return { seq, type, formId: form_id, linkId: link_id, at: iso(at) }
     })
-    // An old copy can also give a new event a number that the firm already saw. So what needs the firm does not depend on its place.
-    const waiting = this.#all<{ formId: string; state: "answered" | "expired" }>(
-      `SELECT id AS formId, state FROM forms WHERE credential_id = ? AND state = 'answered'
-       UNION ALL SELECT form_id, type FROM events WHERE credential_id = ? AND type = 'expired'`,
-      ...[credentialId, credentialId],
-    )
-    return { events, next: events.at(-1)?.seq ?? after, more: rows.length > most, waiting }
+    return { events, next: events.at(-1)?.seq ?? after, more: rows.length > most }
   }
 
   answer(credentialId: string, formId: string) {
@@ -356,6 +358,7 @@ export class Store {
       if (form.answer_hash !== digest) throw new Refusal("conflict")
       if (form.state !== "answered") return { state: form.state }
       this.#run("UPDATE forms SET state = 'confirmed' WHERE id = ?", formId)
+      this.#run("UPDATE events SET waiting = 0 WHERE credential_id = ? AND form_id = ? AND type = 'answered'", credential.id, formId)
       this.#run("UPDATE links SET key = NULL WHERE id = ?", form.answered_link)
       this.#run("UPDATE links SET notice = NULL WHERE form_id = ? AND id <> ?", formId, form.answered_link)
       this.#dropFiles("form_id = ?", formId)
@@ -557,14 +560,20 @@ export class Store {
     this.#checkRoom(link.credential_id, size)
   }
 
-  /** The room of a firm and of the volume. An answer does not ask for it, so an answer is never refused for room. */
+  /** The room of a firm and of the volume. Each open form keeps the room of one answer, so an accepted form can always be answered. */
   #checkRoom(credentialId: string, size: number): void {
+    const { answerBytes, bytesPerCredential, freeBytes } = this.limits
     const stored =
       this.#number("SELECT coalesce(sum(size), 0) AS n FROM files WHERE credential_id = ?", credentialId) +
-      total([...this.#bodies].filter((upload) => upload.credentialId === credentialId))
-    if (stored + size > this.limits.bytesPerCredential) throw new Refusal("quota")
+      this.#number("SELECT count(*) AS n FROM forms WHERE credential_id = ? AND state = 'open'", credentialId) * answerBytes +
+      total([...this.#bodies].filter((body) => body.credentialId === credentialId))
+    if (stored + size > bytesPerCredential) throw new Refusal("quota")
+    this.#checkFree(size, freeBytes + this.#number("SELECT count(*) AS n FROM forms WHERE state = 'open'") * answerBytes)
+  }
+
+  #checkFree(size: number, left: number): void {
     const { bavail, bsize } = statfsSync(this.#folder)
-    if (bavail * bsize - total([...this.#bodies]) - size < this.limits.freeBytes) throw new Refusal("relay_full")
+    if (bavail * bsize - total([...this.#bodies]) - size < left) throw new Refusal("relay_full")
   }
 
   removeUpload(link: Link, fileId: string): void {
@@ -575,6 +584,7 @@ export class Store {
   }
 
   receiveAnswer(size: number, content: Readable): Promise<string> {
+    this.#checkFree(size, this.limits.lastBytes)
     return this.#receiveText({}, size, content)
   }
 
@@ -680,8 +690,8 @@ export class Store {
       link.credential_id,
     )!
     this.#run(
-      "INSERT INTO events (credential_id, seq, type, form_id, link_id, at) VALUES (?, ?, ?, ?, ?, ?)",
-      ...[link.credential_id, seq, type, link.form_id, link.id, this.#now()],
+      "INSERT INTO events (credential_id, seq, type, form_id, link_id, at, waiting) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      ...[link.credential_id, seq, type, link.form_id, link.id, this.#now(), type === "opened" ? 0 : 1],
     )
   }
 

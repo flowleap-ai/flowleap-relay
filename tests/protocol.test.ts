@@ -315,7 +315,7 @@ test("the firm reads events in pages, each event once, also after other firms ha
   assert.equal(first.more, true)
   const second = (await firm.call("GET", `/events?after=${first.next}`)).body
   assert.deepEqual([second.events.length, second.next, second.more], [1, 3, false])
-  assert.deepEqual((await firm.call("GET", "/events?after=3")).body, { events: [], next: 3, more: false, waiting: [] })
+  assert.deepEqual((await firm.call("GET", "/events?after=3")).body, { events: [], next: 3, more: false })
   assert.equal((await firm.call("GET", "/events?after=-1")).status, 400)
 })
 
@@ -341,17 +341,86 @@ test("an old copy of the volume hides no answer and no loss from the firm", asyn
   const old = await testRelay(t, {}, { data })
   const again = new Firm(old.url, firm.credential, () => old.clock.now)
   for (const sent of [answered, lost]) await new Person(old.url, sent, 0).answer({ q1: "a" })
-  const poll = async () => (await again.call("GET", `/events?after=${next}`)).body
-  assert.deepEqual((await poll()).events, [], "the copy gives the new events numbers that the firm already saw")
-  const waiting = (sent: SentForm, state: string) => ({ formId: sent.formId, state })
-  const sorted = (list: { formId: string }[]) => list.toSorted((a, b) => (a.formId < b.formId ? -1 : 1))
-  assert.deepEqual(sorted((await poll()).waiting), sorted([waiting(answered, "answered"), waiting(lost, "answered")]))
-  assert.deepEqual((await old.firm().call("GET", "/events")).body.waiting, [], "another firm")
+  const { body } = await again.call("GET", `/events?after=${next}`)
+  assert.deepEqual(body.events, [], "the copy gives the new events numbers that the firm already saw")
+  const waiting = (sent: SentForm, type: string) => ({ type, formId: sent.formId, linkId: sent.links[0]!.id })
+  assert.deepEqual(await again.waiting(), [waiting(answered, "answered"), waiting(lost, "answered")])
   await confirm(again, answered)
-  assert.deepEqual((await poll()).waiting, [waiting(lost, "answered")])
+  assert.deepEqual(await again.waiting(), [waiting(lost, "answered")])
   old.clock.now += 37 * DAY
   old.store.sweep()
-  assert.deepEqual((await poll()).waiting, [waiting(lost, "expired")])
+  assert.deepEqual(await again.waiting(), [waiting(lost, "expired")])
+})
+
+test("a firm that repeats its last calls heals an old copy of the volume", async (t) => {
+  const relay = await testRelay(t)
+  const firm = relay.firm()
+  const [withdrawn, part, confirmed] = [await firm.send(), await firm.send(), await firm.send()]
+  const data = dataFolder(t)
+  cpSync(relay.data, data, { recursive: true })
+  const later = await firm.send()
+  await new Person(relay.url, confirmed, 0).answer({ q1: "a" })
+  const { bytes } = await firm.answerBytes(confirmed.formId)
+  const calls: [string, string, unknown?][] = [
+    ["DELETE", `/forms/${withdrawn.formId}`],
+    ["DELETE", `/forms/${part.formId}/links/${part.links[0]!.id}`],
+    ["POST", `/forms/${confirmed.formId}/confirm/${await digest(bytes)}`],
+    ["PUT", `/forms/${later.formId}`, later.post],
+  ]
+  for (const call of [...calls, ...calls]) assert.equal((await firm.call(...call)).status, 200)
+
+  const old = await testRelay(t, {}, { data })
+  const again = new Firm(old.url, firm.credential, () => old.clock.now)
+  const state = async (sent: SentForm) => (await new Person(old.url, sent, 0).call("GET", "")).body.state
+  for (const sent of [withdrawn, part, confirmed]) assert.equal(await state(sent), "open", "the copy opens it again")
+  const replies = []
+  for (const call of calls) replies.push((await again.call(...call)).status)
+  assert.deepEqual(replies, [200, 200, 409, 201])
+  await again.call("DELETE", `/forms/${confirmed.formId}`)
+  for (const sent of [withdrawn, part, confirmed]) assert.equal(await state(sent), "closed")
+  assert.equal(await state(later), "open")
+})
+
+test("no firm sees what waits for another firm: not an answer, and not a lost one", async (t) => {
+  const relay = await testRelay(t)
+  const [firm, other] = [relay.firm(), relay.firm()]
+  const lost = await firm.send()
+  const kept = await firm.send({ days: 60 })
+  await new Person(relay.url, lost, 0).answer({ q1: "a" })
+  relay.clock.now += 37 * DAY
+  relay.store.sweep()
+  await new Person(relay.url, kept, 0).answer({ q1: "a" })
+  assert.deepEqual(
+    (await firm.waiting()).map((event) => event.type),
+    ["expired", "answered"],
+  )
+  assert.deepEqual(await other.waiting(), [])
+  assert.deepEqual(await other.events(), [])
+})
+
+test("a firm that reads all pages sees each waiting answer, also when some are confirmed or arrive between two pages", async (t) => {
+  const relay = await testRelay(t, { eventsPerPage: 3 })
+  const firm = relay.firm()
+  const forms = await Promise.all(Array.from({ length: 12 }, () => firm.send({ names: ["one"] })))
+  const answer = (sent: SentForm) => new Person(relay.url, sent, 0).answer({ q1: "a" })
+  for (const sent of forms.slice(0, 9)) await answer(sent)
+  const seen: string[] = []
+  let after = 0
+  for (let page = 0, more = true; more; page++) {
+    const { body } = await firm.call("GET", `/waiting?after=${after}`)
+    assert.ok(body.events.length <= 3)
+    seen.push(...body.events.map((event: { formId: string }) => event.formId))
+    ;({ next: after, more } = body)
+    // Confirm one that was read and one that was not, and answer one more.
+    if (page > 2) continue
+    await confirm(firm, forms[page * 3]!)
+    if (page === 0) await confirm(firm, forms[8]!)
+    await answer(forms[9 + page]!)
+  }
+  const all = forms.map((sent) => sent.formId)
+  assert.deepEqual(seen, [...all.slice(0, 8), ...all.slice(9)])
+  relay.store.limits.eventsPerPage = 100
+  assert.equal((await firm.waiting()).length, 8, "from 0 again: what is not confirmed")
 })
 
 test("a credential opens nothing when one byte of its digest is different", async (t) => {

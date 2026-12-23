@@ -17,8 +17,10 @@ export const DEFAULT_LIMITS = {
   bytesPerForm: GB,
   bytesPerCredential: 20 * GB,
   formsPerCredential: 20_000,
-  /** The free space that the relay leaves on its volume, so that an answer can always be stored. */
+  /** The free space that new forms and uploads leave on the volume, besides the room of one answer for each open form. */
   freeBytes: GB,
+  /** The free space that an answer leaves, for a confirmation and a withdrawal: they make room. */
+  lastBytes: 100 * MB,
   daysAhead: 186,
   daysAfterEnd: 7,
   /** The firm can hear for this time that an answer was deleted before it came for it. */

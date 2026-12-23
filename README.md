@@ -60,8 +60,9 @@ The relay stores no name with a credential. Keep your own list of who has which 
 | `RELAY_PORT`, `RELAY_HOST` | `8787`; `127.0.0.1`, and `0.0.0.0` in the image | Where the relay listens |
 | `RELAY_PROXY_HOPS` | `0` | How many of your proxies stand before the relay. With a wrong number the limits of rate count the wrong address: too low, and all persons share one limit; too high, and a caller can write its own address |
 | `RELAY_FILE_BYTES` | 25 MB and the bytes of the seal (26,220,801) | The largest sealed file |
-| `RELAY_BYTES_PER_CREDENTIAL` | 20 GB | The room of one firm |
-| `RELAY_FREE_BYTES` | 1 GB | The free space that new forms and files leave on the volume, so that an answer can always be stored |
+| `RELAY_BYTES_PER_CREDENTIAL` | 20 GB | The room of one firm. Each open form also takes the room of one answer (1 MB), so that an accepted form can always be answered |
+| `RELAY_FREE_BYTES` | 1 GB | The free space that new forms and uploads leave on the volume, besides 1 MB for each open form |
+| `RELAY_LAST_BYTES` | 100 MB | The free space that an answer leaves, so that a confirmation and a withdrawal, which make room, still work |
 
 Each other limit in [src/limits.ts](src/limits.ts) has its variable in the same way: `filesPerLink` is `RELAY_FILES_PER_LINK`. A value that is not a whole number stops the start.
 
@@ -82,7 +83,7 @@ Each other limit in [src/limits.ts](src/limits.ts) has its variable in the same 
   | `clock_jumped` | The clock of the host ran ahead by more than an hour, or the relay did not run for more than an hour. This sweep deletes nothing by date; the next one, a minute later, does. Check the clock of the host |
   | `fault` | An error, with the route and the reason. The reason `disk_full` means that the volume has no space left |
 
-- **An old copy of the volume.** After you put one back, you have nothing to tell the firms: each poll also gives the forms with an answer that waits. What the copy does not have is lost.
+- **An old copy of the volume.** It opens again the forms and links that a firm withdrew after the copy was made. A firm server closes them again by itself, but only with its next daily check (PROTOCOL.md, rule 11). So tell the firms at once. No answer that the copy has is hidden from its firm. Answers that came after the copy are lost.
 - **An update.** Build the new image and start it on the same volume. A form, a file and an answer that are stored stay. An upload that is open at that moment is sent again by the person.
 
 ## The limit of the encryption

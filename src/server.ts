@@ -180,11 +180,8 @@ function routesOf(store: Store): Route[] {
       const { created, state } = store.post(credential, form!, post)
       return [created ? 201 : 200, { state }]
     }),
-    firm("GET /v1/events", ({ query }, { id }) => {
-      const after = query.get("after") ?? "0"
-      if (!/^\d{1,15}$/.test(after)) throw new Refusal("invalid")
-      return [200, store.events(id, Number(after))]
-    }),
+    firm("GET /v1/events", ({ query }, { id }) => [200, store.events(id, placeOf(query))]),
+    firm("GET /v1/waiting", ({ query }, { id }) => [200, store.events(id, placeOf(query), "waiting")]),
     firm("GET /v1/forms/:form/answer", ({ ids: [form] }, { id }) => [200, store.answer(id, form!)]),
     firm("GET /v1/forms/:form/answer/bytes", ({ response, ids: [form] }, { id }) => sendFile(response, store.answerBytes(id, form!))),
     firm("GET /v1/forms/:form/files/:file", ({ response, ids: [form, file] }, { id }) => sendFile(response, store.file(id, form!, file!))),
@@ -217,7 +214,9 @@ function routesOf(store: Store): Route[] {
   async function sendFile(response: ServerResponse, { path, size }: StoredFile): Promise<null> {
     // Opened in the same moment as the look-up, so no deletion comes between the two.
     const content = createReadStream(path, { fd: openSync(path, "r"), highWaterMark: PART_BYTES })
-    response.writeHead(200, { ...HEADERS, "content-type": "application/octet-stream", "content-length": size })
+    // The caller has the last byte before this call is at its end here. A new call on the connection would come too early, so it closes.
+    const headers = { "content-type": "application/octet-stream", "content-length": size, connection: "close" }
+    response.writeHead(200, { ...HEADERS, ...headers })
     const end = setTimeout(() => response.destroy(), limits.requestSeconds * 1000)
     try {
       await pipeline(content, response)
@@ -247,6 +246,12 @@ const HEADERS = {
 function send(response: ServerResponse, status: number, body?: object): void {
   response.writeHead(status, { ...HEADERS, ...(body ? { "content-type": "application/json" } : {}) })
   response.end(body && JSON.stringify(body))
+}
+
+function placeOf(query: URLSearchParams): number {
+  const after = query.get("after") ?? "0"
+  if (!/^\d{1,15}$/.test(after)) throw new Refusal("invalid")
+  return Number(after)
 }
 
 /** Node ends a body at this length and fails a shorter one, so a check of the length is a check of the body. */

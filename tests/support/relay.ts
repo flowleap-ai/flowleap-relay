@@ -142,8 +142,14 @@ export class Firm {
   answerBytes(formId: Id): Promise<{ status: number; bytes: Bytes }> {
     return download(`${this.url}/v1/forms/${formId}/answer/bytes`, this.credential)
   }
-  async events(after = 0): Promise<{ type: string; formId: Id; linkId: Id }[]> {
-    const { body } = await this.call("GET", `/events?after=${after}`)
+  events(after = 0): Promise<{ type: string; formId: Id; linkId: Id }[]> {
+    return this.page(`/events?after=${after}`)
+  }
+  waiting(): Promise<{ type: string; formId: Id; linkId: Id }[]> {
+    return this.page("/waiting")
+  }
+  private async page(path: string): Promise<{ type: string; formId: Id; linkId: Id }[]> {
+    const { body } = await this.call("GET", path)
     return body.events.map(({ type, formId, linkId }: any) => ({ type, formId, linkId }))
   }
 }
