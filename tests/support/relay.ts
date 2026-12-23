@@ -19,9 +19,11 @@ import {
   sealForm,
   toBase64url,
 } from "../../src/crypto/index.ts"
+import type { FormContent } from "../../src/form/index.ts"
 import { DEFAULT_LIMITS, type Limits } from "../../src/limits.ts"
 import { startRelay } from "../../src/server.ts"
 import { Store } from "../../src/store.ts"
+import { note } from "./content.ts"
 
 export const DAY = 24 * 60 * 60 * 1000
 
@@ -111,7 +113,9 @@ export class Firm {
   call(method: string, path: string, body?: unknown): Promise<Reply> {
     return call(`${this.url}/v1${path}`, method, this.credential, body)
   }
-  async seal(options: { content?: unknown; names?: string[]; days?: number; keys?: FirmKeys } = {}): Promise<SentForm> {
+  async seal(
+    options: { content?: FormContent; names?: string[]; writeTo?: string; days?: number; keys?: FirmKeys } = {},
+  ): Promise<SentForm> {
     const formId = newId()
     const keys = options.keys ?? (await newFirmKeys())
     const names = options.names ?? ["Person One", "Person Two"]
@@ -120,8 +124,8 @@ export class Firm {
       formId,
       endsAt,
       firmPublicKey: keys.publicKey,
-      content: options.content ?? { note: "Which claims?" },
-      recipients: names.map((answeredBy) => ({ notice: { answeredBy, writeTo: "Person Zero" } })),
+      content: options.content ?? note("Which claims?"),
+      recipients: names.map((answeredBy) => ({ notice: { answeredBy, writeTo: options.writeTo ?? "Person Zero" } })),
     })
     const post = {
       endsAt,

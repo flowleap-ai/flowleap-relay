@@ -1,4 +1,5 @@
 import { type Bytes } from "./bytes.ts";
+import type { FormContent } from "../form/index.ts";
 export { type Bytes, fromBase64url, toBase64url } from "./bytes.ts";
 /** Base64url of random or hashed bytes: 22 letters for 128 bits, 43 letters for 256 bits. */
 export type Id = string;
@@ -24,7 +25,7 @@ export type FileEntry = {
 export type OpenedForm = {
     firmPublicKey: string;
     endsAt: string;
-    content: unknown;
+    content: FormContent;
 };
 export type Answer = {
     values: Record<string, unknown>;
@@ -55,7 +56,7 @@ export declare function sealForm(input: {
     firmPublicKey: string;
     /** The same ISO time as in the post to the relay. */
     endsAt: string;
-    content: unknown;
+    content: FormContent;
     recipients: {
         notice: Notice;
     }[];

@@ -387,7 +387,7 @@ export class Store {
                 throw new Refusal("conflict");
             return { created: false };
         }
-        this.#checkUpload(link, size);
+        this.#change(() => this.#makeRoom(link, size));
         const owner = { credentialId, formId, linkId: link.id };
         const created = await this.#receive(owner, size, content, (storedAs, hash) => this.#addUpload(owner, { stored_as: storedAs, id: fileId, size, hash }));
         return { created };
@@ -449,20 +449,34 @@ export class Store {
     #addFile({ credentialId, formId, linkId }, { stored_as, id, size, hash }) {
         this.#run("INSERT INTO files (stored_as, credential_id, form_id, link_id, id, size, hash, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", ...[stored_as, credentialId, formId, linkId ?? null, id, size, hash, this.#now()]);
     }
-    #checkUpload(link, size) {
+    /** Refuse an upload that has no room, or make its room. A refusal drops nothing, because all of this is one change. */
+    #makeRoom(link, size) {
         const open = [...this.#bodies];
-        const ofLink = open.filter((upload) => upload.linkId === link.id);
-        const files = this.#number("SELECT count(*) AS n FROM files WHERE link_id = ?", link.id);
-        if (files + ofLink.length >= this.limits.filesPerLink)
-            throw new Refusal("quota");
-        const linkBytes = this.#number("SELECT coalesce(sum(size), 0) AS n FROM files WHERE link_id = ?", link.id);
-        if (linkBytes + total(ofLink) + size > this.limits.bytesPerLink)
-            throw new Refusal("quota");
+        this.#dropOldest(link.id, open.filter((upload) => upload.linkId === link.id), size);
         const formBytes = this.#number("SELECT coalesce(sum(size), 0) AS n FROM files WHERE form_id = ? AND link_id IS NOT NULL", link.form_id);
         const ofForm = open.filter((upload) => upload.formId === link.form_id);
         if (formBytes + total(ofForm) + size > this.limits.bytesPerForm)
             throw new Refusal("quota");
         this.#checkRoom(link.credential_id, size);
+    }
+    /**
+     * Uploads of the same link that no answer named stay after a reload of the page, and nobody can tell which ones are still wanted. So the
+     * oldest ones go when a new one needs their place. A page that still wants one hears `file_missing` at its answer and sends it again.
+     */
+    #dropOldest(linkId, open, size) {
+        const stored = this.#all("SELECT stored_as, size FROM files WHERE link_id = ? ORDER BY rowid", linkId);
+        let files = stored.length + open.length + 1;
+        let bytes = stored.reduce((sum, file) => sum + file.size, 0) + total(open) + size;
+        const isOver = () => files > this.limits.filesPerLink || bytes > this.limits.bytesPerLink;
+        for (const file of stored) {
+            if (!isOver())
+                return;
+            this.#dropFiles("stored_as = ?", file.stored_as);
+            files--;
+            bytes -= file.size;
+        }
+        if (isOver())
+            throw new Refusal("quota");
     }
     /** The room of a firm and of the volume. Each open form keeps the room of one answer, so an accepted form can always be answered. */
     #checkRoom(credentialId, size) {

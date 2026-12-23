@@ -20,6 +20,7 @@ import {
   sealFile,
   sealForm,
 } from "../src/crypto/index.ts"
+import { FOUR, note } from "./support/content.ts"
 import { changed, collect, inParts } from "./support/bytes.ts"
 
 const hex = (text: string) => new Uint8Array(Buffer.from(text, "hex"))
@@ -34,7 +35,7 @@ async function sealedForm(recipients = ["Person One", "Person Two"]) {
     formId,
     endsAt: END,
     firmPublicKey: keys.publicKey,
-    content: { note: "Which claims?", questions: [{ id: "q1", kind: "choice" }] },
+    content: note("Which claims?", { blocks: FOUR }),
     recipients: recipients.map((answeredBy) => ({ notice: { answeredBy, writeTo: "Person Zero" } })),
   })
   return { keys, formId, sealed, first: sealed.links[0]!, second: sealed.links[1]! }
@@ -79,7 +80,7 @@ test("each link opens the form, and each link has its own secret, id and key", a
   const { formId, sealed, keys, first, second } = await sealedForm()
   for (const link of [first, second]) {
     const opened = await openForm({ formId, secret: link.secret, key: link.key, form: sealed.form })
-    assert.deepEqual(opened.content, { note: "Which claims?", questions: [{ id: "q1", kind: "choice" }] })
+    assert.deepEqual(opened.content, note("Which claims?", { blocks: FOUR }))
     assert.equal(opened.firmPublicKey, keys.publicKey)
     assert.equal(opened.endsAt, END, "the end date of the firm, not of the relay")
     assert.equal(fromBase64url(link.secret).length, 32, "a secret of 256 bits")
@@ -287,7 +288,7 @@ test("a form and a notice with other fields do not open", async () => {
     const notice = await sealBox(await derive(contentKey, "notice", formId), noticePlace, pack(bad, 256))
     await assert.rejects(openNotice({ formId, secret: second.secret, key: second.key, answeredLinkId: first.id, notice }), /not a notice/)
   }
-  const good = { firmPublicKey: (await newFirmKeys()).publicKey, endsAt: END, content: null }
+  const good = { firmPublicKey: (await newFirmKeys()).publicKey, endsAt: END, content: note("") }
   for (const bad of [
     { ...good, firmPublicKey: "x" },
     { ...good, endsAt: "soon" },
@@ -302,10 +303,10 @@ test("a form and a notice with other fields do not open", async () => {
 })
 
 test("a form that would not open is refused before it is sealed", async () => {
-  const good = { formId: newId(), endsAt: END, firmPublicKey: (await newFirmKeys()).publicKey, content: null as unknown }
+  const good = { formId: newId(), endsAt: END, firmPublicKey: (await newFirmKeys()).publicKey, content: note("") }
   const words = "a".repeat(1000)
   const seal = (change: object, notice: unknown = { answeredBy: words, writeTo: words }) =>
-    sealForm({ ...good, ...change, recipients: [{ notice: notice as { answeredBy: string; writeTo: string } }] })
+    sealForm({ ...good, ...(change as object), recipients: [{ notice: notice as { answeredBy: string; writeTo: string } }] })
   assert.equal((await seal({})).links.length, 1)
   for (const change of [{ content: undefined }, { content: () => 1 }, { endsAt: "2026-12-21" }, { firmPublicKey: "x" }])
     await assert.rejects(seal(change), /not a form/, String(Object.keys(change)))

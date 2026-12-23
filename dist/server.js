@@ -3,6 +3,7 @@ import { createReadStream, openSync } from "node:fs";
 import { createServer } from "node:http";
 import { pipeline } from "node:stream/promises";
 import { answerPostLimit, formPostLimit, readAnswerPost, readFormPost } from "./bodies.js";
+import { HEADERS, PAGE, PAGE_HEADERS, pageFiles } from "./pageFiles.js";
 import { callerOf, Rate } from "./rate.js";
 import { REFUSALS, Refusal } from "./refusal.js";
 const MINUTE = 60_000;
@@ -43,7 +44,7 @@ export async function startRelay({ store, port, host, proxyHops, log, now = Date
     function run(route, call) {
         const { request } = call;
         if (route.by === "anyone")
-            return route.run();
+            return route.run(call);
         const caller = callerOf(String(request.socket.remoteAddress), request.headers["x-forwarded-for"], proxyHops);
         const bearer = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1] ?? "";
         // After too many guesses each call of the address is refused before the look-up, so the answer does not tell a right guess.
@@ -119,7 +120,14 @@ export async function startRelay({ store, port, host, proxyHops, log, now = Date
         },
     };
 }
-const SHAPES = { form: "([\\w-]{22})", file: "([\\w-]{22})", link: "([\\w-]{43})", digest: "([\\w-]{43})" };
+const SHAPES = {
+    form: "([\\w-]{22})",
+    file: "([\\w-]{22})",
+    link: "([\\w-]{43})",
+    digest: "([\\w-]{43})",
+    any: "(.*)",
+    asset: "(src/.+)",
+};
 /** "GET /v1/forms/:form/answer" gives the name for the log and the pattern of the path. */
 function at(name) {
     const path = name.slice(name.indexOf("/")).replace(/:(\w+)/g, (_, part) => SHAPES[part]);
@@ -130,6 +138,7 @@ const firm = (name, run) => ({ ...at(name), by: "firm", run });
 const person = (name, run) => ({ ...at(name), by: "person", run });
 function routesOf(store) {
     const { limits } = store;
+    const files = pageFiles();
     /** The open form and the open answer of each link. */
     const open = new Map();
     /**
@@ -148,6 +157,14 @@ function routesOf(store) {
         anyone("GET /healthz", () => {
             store.check();
             return [200, { ok: true }];
+        }),
+        // Each address under /f gives the page, also a cut one: the page then says so in words.
+        anyone("GET /f/:any", ({ request, response }) => sendPage(request, response, files.get(PAGE))),
+        anyone("GET /:asset", ({ request, response, ids: [name] }) => {
+            const file = files.get(name);
+            if (!file)
+                throw new Refusal("not_found");
+            return sendPage(request, response, file);
         }),
         firm("PUT /v1/forms/:form", async ({ request, ids: [form] }, credential) => {
             const length = lengthOf(request, formPostLimit(limits));
@@ -207,12 +224,14 @@ function reasonOf(error) {
     const { code, errcode, name } = error;
     return code === "ENOSPC" || errcode === SQLITE_FULL ? DISK_FULL : (code ?? name);
 }
-const HEADERS = {
-    "cache-control": "no-store",
-    "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
-    "referrer-policy": "no-referrer",
-    "x-content-type-options": "nosniff",
-};
+function sendPage(request, response, { type, body, gzip }) {
+    const zipped = /\bgzip\b/.test(String(request.headers["accept-encoding"]));
+    const content = zipped ? gzip : body;
+    const encoding = zipped ? { "content-encoding": "gzip" } : {};
+    response.writeHead(200, { ...PAGE_HEADERS, ...encoding, vary: "accept-encoding", "content-type": type, "content-length": content.length });
+    response.end(content);
+    return null;
+}
 function send(response, status, body) {
     response.writeHead(status, { ...HEADERS, ...(body ? { "content-type": "application/json" } : {}) });
     response.end(body && JSON.stringify(body));

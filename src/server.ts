@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo, Socket } from "node:net"
 import { pipeline } from "node:stream/promises"
 import { answerPostLimit, formPostLimit, readAnswerPost, readFormPost } from "./bodies.ts"
+import { HEADERS, PAGE, PAGE_HEADERS, type PageFile, pageFiles } from "./pageFiles.ts"
 import { callerOf, Rate } from "./rate.ts"
 import { REFUSALS, Refusal } from "./refusal.ts"
 import type { Credential, Link, Store, StoredFile } from "./store.ts"
@@ -25,7 +26,7 @@ type Reply = [status: number, body?: object] | null
 type FirmRun = (call: Call, credential: Credential) => Reply | Promise<Reply>
 type PersonRun = (call: Call, link: Link) => Reply | Promise<Reply>
 type Route = { name: string; path: RegExp } & (
-  | { by: "anyone"; run: () => [status: number, body: object] }
+  | { by: "anyone"; run: (call: Call) => Reply }
   | { by: "firm"; run: FirmRun }
   | { by: "person"; run: PersonRun }
 )
@@ -70,7 +71,7 @@ export async function startRelay({ store, port, host, proxyHops, log, now = Date
 
   function run(route: Route, call: Call): Reply | Promise<Reply> {
     const { request } = call
-    if (route.by === "anyone") return route.run()
+    if (route.by === "anyone") return route.run(call)
     const caller = callerOf(String(request.socket.remoteAddress), request.headers["x-forwarded-for"] as string | undefined, proxyHops)
     const bearer = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1] ?? ""
     // After too many guesses each call of the address is refused before the look-up, so the answer does not tell a right guess.
@@ -142,19 +143,27 @@ export async function startRelay({ store, port, host, proxyHops, log, now = Date
   }
 }
 
-const SHAPES: Record<string, string> = { form: "([\\w-]{22})", file: "([\\w-]{22})", link: "([\\w-]{43})", digest: "([\\w-]{43})" }
+const SHAPES: Record<string, string> = {
+  form: "([\\w-]{22})",
+  file: "([\\w-]{22})",
+  link: "([\\w-]{43})",
+  digest: "([\\w-]{43})",
+  any: "(.*)",
+  asset: "(src/.+)",
+}
 
 /** "GET /v1/forms/:form/answer" gives the name for the log and the pattern of the path. */
 function at(name: string): { name: string; path: RegExp } {
   const path = name.slice(name.indexOf("/")).replace(/:(\w+)/g, (_, part: string) => SHAPES[part]!)
   return { name, path: new RegExp(`^${path}$`) }
 }
-const anyone = (name: string, run: () => [status: number, body: object]): Route => ({ ...at(name), by: "anyone", run })
+const anyone = (name: string, run: (call: Call) => Reply): Route => ({ ...at(name), by: "anyone", run })
 const firm = (name: string, run: FirmRun): Route => ({ ...at(name), by: "firm", run })
 const person = (name: string, run: PersonRun): Route => ({ ...at(name), by: "person", run })
 
 function routesOf(store: Store): Route[] {
   const { limits } = store
+  const files = pageFiles()
   /** The open form and the open answer of each link. */
   const open = new Map<string, ServerResponse>()
   /**
@@ -172,6 +181,13 @@ function routesOf(store: Store): Route[] {
     anyone("GET /healthz", () => {
       store.check()
       return [200, { ok: true }]
+    }),
+    // Each address under /f gives the page, also a cut one: the page then says so in words.
+    anyone("GET /f/:any", ({ request, response }) => sendPage(request, response, files.get(PAGE)!)),
+    anyone("GET /:asset", ({ request, response, ids: [name] }) => {
+      const file = files.get(name!)
+      if (!file) throw new Refusal("not_found")
+      return sendPage(request, response, file)
     }),
 
     firm("PUT /v1/forms/:form", async ({ request, ids: [form] }, credential) => {
@@ -236,11 +252,13 @@ function reasonOf(error: unknown): string {
   return code === "ENOSPC" || errcode === SQLITE_FULL ? DISK_FULL : (code ?? name)
 }
 
-const HEADERS = {
-  "cache-control": "no-store",
-  "content-security-policy": "default-src 'none'; frame-ancestors 'none'",
-  "referrer-policy": "no-referrer",
-  "x-content-type-options": "nosniff",
+function sendPage(request: IncomingMessage, response: ServerResponse, { type, body, gzip }: PageFile): null {
+  const zipped = /\bgzip\b/.test(String(request.headers["accept-encoding"]))
+  const content = zipped ? gzip : body
+  const encoding = zipped ? { "content-encoding": "gzip" } : {}
+  response.writeHead(200, { ...PAGE_HEADERS, ...encoding, vary: "accept-encoding", "content-type": type, "content-length": content.length })
+  response.end(content)
+  return null
 }
 
 function send(response: ServerResponse, status: number, body?: object): void {

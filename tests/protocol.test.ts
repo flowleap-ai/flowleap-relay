@@ -5,13 +5,14 @@ import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
 import { setTimeout as wait } from "node:timers/promises"
 import { digest, fromBase64url, newId, openAnswer, openFile, openForm, openNotice, toBase64url } from "../src/crypto/index.ts"
+import { note } from "./support/content.ts"
 import { changed, collect, inParts } from "./support/bytes.ts"
 import { confirm, DAY, dataFolder, Firm, halfRequest, Person, type SentForm, testRelay } from "./support/relay.ts"
 
 test("a form goes out, an answer with files comes back, and the firm confirms it", async (t) => {
   const relay = await testRelay(t)
   const firm = relay.firm()
-  const sent = await firm.send({ content: { note: "Which claims?" } })
+  const sent = await firm.send({ content: note("Which claims?") })
   const { formId, keys } = sent
   const anna = new Person(relay.url, sent, 0)
   const tom = new Person(relay.url, sent, 1)
@@ -20,7 +21,7 @@ test("a form goes out, an answer with files comes back, and the firm confirms it
   assert.equal(open.state, "open")
   assert.equal(open.endsAt, sent.post.endsAt)
   const form = await openForm({ formId, secret: anna.link.secret, key: fromBase64url(open.key), form: (await anna.form()).bytes })
-  assert.deepEqual(form, { firmPublicKey: keys.publicKey, endsAt: sent.post.endsAt, content: { note: "Which claims?" } })
+  assert.deepEqual(form, { firmPublicKey: keys.publicKey, endsAt: sent.post.endsAt, content: note("Which claims?") })
 
   const upload = await anna.upload("the signed power")
   assert.equal(upload.reply.status, 201)

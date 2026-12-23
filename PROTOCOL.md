@@ -31,6 +31,24 @@ Each sealed value starts with one byte, the version `1`. Each one has associated
 - The SHA-256 of the form in the key of a link stops a holder of one link from making another form for a second holder.
 - `files` in the answer has the id, the key, the name, the type and the size of each file. The relay sees only the id and the sealed size.
 
+## The content of a form
+
+`content` has its own schema with its own version, in `src/form/index.ts` (`@flowleap/relay/form`). `sealForm` and `openForm` check it with `checkContent`, so a firm cannot seal a form that the page would refuse. Only the known fields go through. The content has no HTML.
+
+| Field | What it is |
+|---|---|
+| `version` | `1`. A page refuses another number. So the relay gets a new version first, then the firm servers use it |
+| `language` | `en`, `de` or `fr`, for the words of the page itself |
+| `letterhead` | `name` (with a letter or a digit), `address` (a line for each line), `font` (`sans` or `serif`) and `logo`: null, or `{ type, data }` with a PNG or a JPEG as base64url, at most 512 kB and 16 million pixels. The check reads the bytes, not only the type. It refuses a JPEG with a marker before the frame that is no table, no comment and no data of a program |
+| `title`, `from` | The title of the form, and the person of the firm who asks |
+| `blocks` | The cover note and the questions in one list, in the order of the text: `paragraph`, `heading` (level 1 to 3), `list`, `question` |
+| `fileBytes` | The largest file that the firm takes |
+
+- Words are a list of `{ text, bold?, italic?, link? }`. A line break in a paragraph is `\n`. A link goes only to `http` or `https`, with no user name in it.
+- A question is `{ id, kind, label, required }`; a `choice` also has `options` (`{ id, label }`) and `multiple`. An id has 1 to 64 letters, digits, `-` or `_`, and starts with a letter or a digit. A form has at most 50 questions, and each id is there once.
+- `values` in the answer has one entry for each question, under its id. A `choice` gives a list of the ids of options, also when only one is allowed. A `text` gives the words, at most 5,000 letters. A `date` gives `YYYY-MM-DD`. A `file` gives a list of ids of `files`. No answer is `null`.
+- `problemOf(question, value)` says what is wrong with a value. The page asks it before it sends. The firm server asks it again, because any program with the link can send an answer. It must also check that each file id is in `files`, and that no entry is without a question.
+
 ## The calls
 
 All paths start with `/v1`. Bodies are JSON, and bytes in JSON are base64url. The sealed form, the sealed answer and each sealed file come back as raw bytes (`application/octet-stream`). Each request with a body needs `Content-Length`. A connection carries one call at a time: a call that arrives before the last one ended closes the connection. The connection closes after each reply of raw bytes. A call that takes longer than 15 minutes in one direction is closed. A body with a field that is not in this list is refused. An error is `{ "error": "<code>" }`.
@@ -62,7 +80,7 @@ A form of another firm gives 404 `not_found`, as a form that does not exist.
 | Links of a form | 50 |
 | Sealed answer without its files | 1 MB |
 | Sealed file | 26,220,801 bytes: 25 MB and the seal |
-| Files of a link | 20, together 250 MB |
+| Files of a link | 20, together 250 MB. A new upload takes the place of the oldest ones of its link |
 | Files of a form, of all links | 1 GB |
 | Forms of a firm | 20,000 |
 | Room of a firm | 20 GB. Each open form takes 1 MB more, for its answer |
@@ -84,20 +102,22 @@ A form of another firm gives 404 `not_found`, as a form that does not exist.
 
 ### The page of the person
 
+The relay serves the page at `/f/<form id>`, also for an address that is cut, and its files under `/src/`.
+
 Header: `Authorization: Bearer <token of the link>`. All calls go to the origin of the page; the relay sends no CORS header.
 
 | Call | Body | Answer |
 |---|---|---|
 | `GET /link` | | One of the four states below |
 | `GET /link/form` | | The sealed bytes of the form, only in the state `open`; else 409 `answered` or 410 `closed` |
-| `PUT /link/files/<file id>` | The sealed bytes of one file | 201; the same bytes again: 200; other bytes with this id: 409 `conflict` |
+| `PUT /link/files/<file id>` | The sealed bytes of one file | 201; the same bytes again: 200; other bytes with this id: 409 `conflict`. When the link has no room, the relay deletes its oldest uploads for it. 413 `quota`: there is still no room, for the form, for the firm, or beside an upload that is still arriving |
 | `DELETE /link/files/<file id>` | | 204, also when there is no such file |
 | `POST /link/answer` | `{ answer, files: [<file id>] }` | The state `answered`, by `you`; the same answer again: the same, also when the firm withdrew the link later. Another answer was first: 409 `answered` |
 
 | State of `GET /link` | Fields | What the page can say |
 |---|---|---|
 | `open` | `endsAt`, `key` | The form, from `GET /link/form` |
-| `answered`, `by: "you"` | `answeredAt` | "Answered on ..." |
+| `answered`, `by: "you"` | `answeredAt` | "The answers were sent with this link on ...". Not "Thank you": see rule 9 |
 | `answered`, `by: "other"` | `answeredAt`, `linkId`, `key`, `notice` | "Answered by ... on ...", with `openNotice` |
 | `closed` | `endsAt` | "This link no longer works". The relay does not say if the firm withdrew the link or if its end came |
 
@@ -105,14 +125,16 @@ A link that the relay does not know gives 404 `not_found`. This is also the answ
 
 **The rules for the page**
 
-1. Upload the files when the person sends, then the answer. An upload that no answer took is deleted after 24 hours, and with the answer of any link.
+1. Upload the files when the person sends, then the answer. An upload that no answer took is deleted after 24 hours, and with the answer of any link. It is also deleted when the link needs its room: after a reload the old uploads of the page are of no use, and only the relay still knows them.
 2. After a lost response of the answer, send the same bytes again. A new seal is another answer.
-3. `file_missing` means that an upload is gone: seal and upload the file again.
+3. `file_missing` means that an upload is gone: seal and upload the file again. Do this only a few times. Two tabs with one link can take the room from each other.
 4. A browser sends a `Blob` with its length. Collect the chunks of `sealFile` in a `Blob`; a stream as a body has no length and is refused.
 5. After the answer drop the answer, the files and their keys. The page cannot open the sealed answer, because the private key is on the firm server.
 6. Show the `endsAt` of the opened form: it is the date of the firm. The `endsAt` and the `answeredAt` of the relay are only the word of the relay. If the two end dates differ, do not send the answer.
 7. A link has one open `GET /link/form` and one open `POST /link/answer`. A new one closes the one before, so after a lost connection make the call again at once, with the same bytes.
 8. Load no script, font or image of another origin, and serve the page with a strict `Content-Security-Policy`.
+9. Say that the answers were sent only when `POST /link/answer` gave the state `answered`, by `you`, for these bytes. `GET /link` says `by: "you"` for each person and each tab with this link, also when their own answers did not go out. After a refusal keep the answers of the person readable.
+10. An error is a word of the relay only with its code and its status from this document. A proxy can send a 403 or a 404 of its own, which does not say that the form is gone.
 
 ### Anyone
 
@@ -132,6 +154,7 @@ A link that the relay does not know gives 404 `not_found`. This is also the answ
 | The firm withdraws the form | The form, all keys, notices and uploads | The ids and times |
 | 7 days after `endsAt` | Everything, also an answer that the firm did not confirm | For such an answer the event `expired`: the ids of the form and the link, and the time, for 90 days. Else nothing |
 | 24 hours after an upload with no answer | The upload | |
+| A link needs room for a new upload | Its oldest uploads that no answer named, as many as needed | The other uploads |
 | The operator ends a credential | All forms of the firm | The id and the times of the credential |
 
 An answer can come until `endsAt`, so the firm always has at least 7 days to fetch it.

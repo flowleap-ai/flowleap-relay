@@ -1,3 +1,6 @@
+// The check of a value after it is opened. The seal proves who could write it, not that it has the right form: any program that has the
+// link can seal an answer. This file is not public: use index.ts.
+import { checkContent } from "../form/index.js";
 /** The most files that one answer can name. */
 const MOST_FILES = 100;
 const NAME_LETTERS = 1000;
@@ -34,7 +37,7 @@ export function checkForm(value) {
         const { firmPublicKey, endsAt, content } = value;
         // 87 letters are the 65 bytes of a public key. WebCrypto checks that it is a point of the curve.
         if (isText(firmPublicKey, /^[\w-]{87}$/) && isText(endsAt, /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/))
-            return { firmPublicKey, endsAt, content };
+            return { firmPublicKey, endsAt, content: checkContent(content) };
     }
     throw new Error("the sealed value is not a form");
 }
