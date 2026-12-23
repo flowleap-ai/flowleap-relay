@@ -876,6 +876,19 @@ for (const engine of [chromium, webkit, firefox])
       assert.equal((await answerOf(set)).values.remark, "FIRST")
     })
 
+    test("a refusal of an empty answer keeps nothing, names nobody and does not hold the person", async (t) => {
+      const set = await setUp(t, full({ from: "", blocks: [question(REMARK)] }))
+      const page = await open(t, set)
+      await title(page, "Claims")
+      await new Person(set.relay.url, set.sent, 0).answer({})
+      await send(page)
+      await title(page, "This form was already answered")
+      const words = await page.locator("main").innerText()
+      assert.match(words, /Your own answers were not sent/)
+      assert.doesNotMatch(words, /You can copy|write to/)
+      assert.equal(await isWarned(page), "none")
+    })
+
     test("a word of success needs the reply of the relay itself", async (t) => {
       const set = await setUp(t, full({ blocks: [question(REMARK)] }))
       const page = await open(t, set)
