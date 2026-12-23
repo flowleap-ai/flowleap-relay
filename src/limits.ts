@@ -21,9 +21,14 @@ export const DEFAULT_LIMITS = {
   freeBytes: GB,
   daysAhead: 186,
   daysAfterEnd: 7,
+  /** The firm can hear for this time that an answer was deleted before it came for it. */
+  expiredEventDays: 90,
   /** An upload that no answer took is deleted after this time. */
   uploadHours: 24,
   eventsPerPage: 200,
+  /** The JSON bodies in memory at the same time: of all callers, and of the firm and the links of one credential. */
+  memoryBytes: 64 * MB,
+  memoryPerCredential: 16 * MB,
   /** The limits of rate are for one minute. */
   requestsPerAddress: 300,
   failuresPerAddress: 20,

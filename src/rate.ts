@@ -1,16 +1,12 @@
-// The limits of rate. They count in memory for one minute and then forget, so no address is ever stored.
+// The limits of rate. They count in memory, and the relay calls `forget` each minute, so no address stays longer.
 import { isIPv4 } from "node:net"
 import { Refusal } from "./refusal.ts"
 
-const MINUTE = 60_000
-
 export class Rate {
-  readonly #now: () => number
   readonly #counts = new Map<string, number>()
-  #ends = 0
 
-  constructor(now: () => number) {
-    this.#now = now
+  forget(): void {
+    this.#counts.clear()
   }
 
   /** Count one act, and refuse it when there were more than `most` in this minute. */
@@ -26,10 +22,6 @@ export class Rate {
   }
 
   #read(kind: string, who: string): number {
-    if (this.#now() >= this.#ends) {
-      this.#counts.clear()
-      this.#ends = this.#now() + MINUTE
-    }
     return this.#counts.get(`${kind} ${who}`) ?? 0
   }
 }

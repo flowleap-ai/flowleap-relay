@@ -60,6 +60,7 @@ The relay stores no name with a credential. Keep your own list of who has which 
 | `RELAY_PROXY_HOPS` | `0` | How many of your proxies stand before the relay. With a wrong number the limits of rate count the wrong address: too low, and all persons share one limit; too high, and a caller can write its own address |
 | `RELAY_FILE_BYTES` | 25 MB and the bytes of the seal (26,220,801) | The largest sealed file |
 | `RELAY_BYTES_PER_CREDENTIAL` | 20 GB | The room of one firm |
+| `RELAY_MEMORY_BYTES`, `RELAY_MEMORY_PER_CREDENTIAL` | 64 MB, 16 MB | The JSON bodies that the relay keeps in memory at the same time, for all callers and for one firm with its links. Over it, a caller hears "try again" |
 | `RELAY_FREE_BYTES` | 1 GB | The free space that new forms and files leave on the volume, so that an answer can always be stored |
 
 Each other limit in [src/limits.ts](src/limits.ts) has its variable in the same way: `filesPerLink` is `RELAY_FILES_PER_LINK`. A value that is not a whole number stops the start.
@@ -69,14 +70,25 @@ Each other limit in [src/limits.ts](src/limits.ts) has its variable in the same 
 - **One process for one volume.** The start deletes the uploads that a crash left. A second relay on the same volume would lose its open uploads.
 - **Backups.** A backup keeps what the relay deletes. Make no backup of the volume, or keep it less than 7 days. If the volume is lost, the answers that the firm did not fetch are lost, and the firm sends the form again.
 - **Deleted bytes.** The relay writes zeros over deleted values in its database, and it removes the file of an upload. It does not write over the blocks of that file on the disk, and an SSD or a snapshot of the host can keep old blocks. What can stay is encrypted.
-- **The log** has the start, the stop, the number of deleted forms, and each fault with its route and code. It has no id, no address and no content.
+- **Memory.** Give the relay 512 MB. With 1,440 slow connections of `scripts/flood.ts` the process took 272 MB, and another firm went on. This was measured outside a container; `scripts/flood.sh` does it in one with 512 MB.
+- **The log** has one line of JSON for each event. It has no id, no address and no content.
+
+  | Event | What it means |
+  |---|---|
+  | `started`, `stopped` | The relay started or stopped |
+  | `swept` | Old forms and uploads were deleted, with their number |
+  | `answers_lost` | This number of answers was deleted 7 days after the end of their forms, and the firm had not confirmed them. The firm gets the event `expired`. Ask if its server runs |
+  | `clock_jumped` | The clock of the host ran ahead by more than an hour, or the relay did not run for more than an hour. This sweep deletes nothing by date; the next one, a minute later, does. Check the clock of the host |
+  | `fault` | An error, with the route and the reason. The reason `disk_full` means that the volume has no space left |
+
+- **An old copy of the volume.** After you put one back, tell each firm to read its events from 0.
 - **An update.** Build the new image and start it on the same volume. A form, a file and an answer that are stored stay. An upload that is open at that moment is sent again by the person.
 
 ## The limit of the encryption
 
 The relay cannot read what it stores. But the relay also serves the page that opens the form in the browser. A person who controls the relay can serve a changed page, and that page can read the secret of the link and the answer. The open source, a relay of your own and the strict rules of the page make this harder and easier to find. They do not make it impossible.
 
-A person who gets the link can open the form and can answer it. The link is as secret as the e-mail that carries it.
+A person who gets the link can open the form and can answer it, so an answer proves only that someone had the link. The link is as secret as the e-mail that carries it.
 
 ## Work on the code
 

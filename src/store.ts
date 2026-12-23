@@ -16,6 +16,8 @@ import { Refusal } from "./refusal.ts"
 
 const DAY = 24 * 60 * 60 * 1000
 const HOUR = 60 * 60 * 1000
+/** The clock on the wall may run this far ahead of the time that passed, before a sweep trusts it less than its last sweep. */
+const CLOCK_JUMP = HOUR
 
 const SCHEMA = `
   CREATE TABLE credentials (
@@ -66,13 +68,15 @@ const SCHEMA = `
   CREATE TABLE events (
     credential_id TEXT NOT NULL REFERENCES credentials,
     seq INTEGER NOT NULL,
-    type TEXT NOT NULL CHECK (type IN ('opened', 'answered')),
-    form_id TEXT NOT NULL REFERENCES forms ON DELETE CASCADE,
+    type TEXT NOT NULL CHECK (type IN ('opened', 'answered', 'expired')),
+    form_id TEXT NOT NULL,
     link_id TEXT NOT NULL,
     at INTEGER NOT NULL,
     PRIMARY KEY (credential_id, seq)
   ) STRICT, WITHOUT ROWID;
   CREATE INDEX events_of_form ON events (form_id);
+  CREATE INDEX events_expired ON events (at) WHERE type = 'expired';
+  CREATE TABLE sweeps (last_at INTEGER NOT NULL) STRICT;
   PRAGMA user_version = 1;
 `
 
@@ -84,6 +88,8 @@ type FormRow = {
   state: State
   post_hash: string
   ends_at: number
+  /** The sealed form and the sealed answer. */
+  bytes: number
   answered_at: number | null
   answered_link: string | null
   answer_hash: string | null
@@ -96,6 +102,9 @@ export type Link = Omit<FormRow, "id" | "post_hash"> & {
   opened_at: number | null
   withdrawn_at: number | null
 }
+
+/** What a caller proved: the credential, and which of its secrets. A change checks both again, because a body can arrive slowly. */
+export type Credential = { id: string; secretHash: Uint8Array }
 
 type FileRow = { stored_as: string; id: string; size: number; hash: string }
 
@@ -112,19 +121,35 @@ const base64url = (bytes: Uint8Array) => Buffer.from(bytes).toString("base64url"
 const iso = (at: number) => new Date(at).toISOString()
 const newId = () => randomBytes(16).toString("base64url")
 
+/** What one sweep did. */
+export type Swept = { forms: number; files: number; answersLost: number; clockJumped: boolean }
+
+type StoreOptions = {
+  data: string
+  limits: Limits
+  now: () => number
+  /** A clock that nobody can set, in milliseconds. */
+  monotonic?: () => number
+}
+
 export class Store {
   readonly limits: Limits
   readonly #now: () => number
+  readonly #monotonic: () => number
   readonly #folder: string
   readonly #db: DatabaseSync
   readonly #uploads = new Set<OpenUpload>()
   /** The files of the rows that the change of this moment deleted. */
   #dropped: string[] = []
 
-  constructor({ data, limits, now }: { data: string; limits: Limits; now: () => number }) {
+  /** The two clocks at the last sweep. At a start, the wall time is the one of the last sweep before it. */
+  #lastSweep: { wall: number; monotonic: number }
+
+  constructor({ data, limits, now, monotonic = () => performance.now() }: StoreOptions) {
     if (!data) throw new Error("RELAY_DATA does not name the folder of the relay")
     this.limits = limits
     this.#now = now
+    this.#monotonic = monotonic
     this.#folder = join(data, "files")
     mkdirSync(this.#folder, { recursive: true, mode: 0o700 })
     this.#db = new DatabaseSync(join(data, "relay.db"), { timeout: 5000 })
@@ -135,6 +160,8 @@ export class Store {
       if (version === 0) this.#db.exec(SCHEMA)
       else if (version !== 1) throw new Error("the database is of a later version of the relay")
     })
+    const last = this.#get<{ last_at: number }>("SELECT last_at FROM sweeps")
+    this.#lastSweep = { wall: last?.last_at ?? now(), monotonic: monotonic() }
   }
 
   close(): void {
@@ -173,6 +200,7 @@ export class Store {
         throw new Error("no active credential has this id")
       this.#dropFiles("credential_id = ?", id)
       this.#run("DELETE FROM forms WHERE credential_id = ?", id)
+      this.#run("DELETE FROM events WHERE credential_id = ?", id)
     })
   }
 
@@ -193,21 +221,35 @@ export class Store {
 
   // The calls of a firm.
 
-  /** The id of the credential that a caller proves, or null. */
-  credentialOf(bearer: string): string | null {
+  /** The credential that a caller proves, or null. */
+  credentialOf(bearer: string): Credential | null {
     const [version, id, secret, ...rest] = bearer.split(".")
     if (version !== "relay1" || !id || !secret || rest.length) return null
-    const row = this.#get<{ secret_hash: Uint8Array }>("SELECT secret_hash FROM credentials WHERE id = ? AND ended_at IS NULL", id)
-    return row && timingSafeEqual(row.secret_hash, sha256(Buffer.from(secret, "base64url")).digest()) ? id : null
+    const credential = { id, secretHash: sha256(Buffer.from(secret, "base64url")).digest() }
+    return this.#isActive(credential) ? credential : null
   }
 
-  post(credentialId: string, formId: string, post: FormPost): { created: boolean; state: State } {
+  #isActive({ id, secretHash }: Credential): boolean {
+    const row = this.#get<{ secret_hash: Uint8Array }>("SELECT secret_hash FROM credentials WHERE id = ? AND ended_at IS NULL", id)
+    return row !== null && timingSafeEqual(row.secret_hash, secretHash)
+  }
+
+  /** A change of a firm. The operator can end or renew the credential at any time before it. */
+  #changeOf<T>(credential: Credential, work: () => T): T {
+    return this.#change(() => {
+      if (!this.#isActive(credential)) throw new Refusal("unauthorized")
+      return work()
+    })
+  }
+
+  post(credential: Credential, formId: string, post: FormPost): { created: boolean; state: State } {
+    const credentialId = credential.id
     const { endsAt, form, links } = post
     const hash = sha256(
       JSON.stringify([endsAt, base64url(form), links.map((link) => [link.id, base64url(link.key), base64url(link.notice)])]),
     )
     const postHash = hash.digest("base64url")
-    return this.#change(() => {
+    return this.#changeOf(credential, () => {
       const known = this.#get<FormRow>("SELECT credential_id, state, post_hash FROM forms WHERE id = ?", formId)
       if (known) {
         if (known.credential_id !== credentialId || known.post_hash !== postHash) throw new Refusal("conflict")
@@ -230,6 +272,8 @@ export class Store {
   }
 
   events(credentialId: string, after: number) {
+    // The relay lost its data, or an old copy of its volume came back. New events would hide behind this place.
+    if (after > this.#number("SELECT last_event AS n FROM credentials WHERE id = ?", credentialId)) throw new Refusal("unknown_place")
     const most = this.limits.eventsPerPage
     const rows = this.#all<{ seq: number; type: string; form_id: string; link_id: string; at: number }>(
       "SELECT seq, type, form_id, link_id, at FROM events WHERE credential_id = ? AND seq > ? ORDER BY seq LIMIT ?",
@@ -262,9 +306,9 @@ export class Store {
    * The firm has the answer with this digest. Now the form, the answer and the files go. The other links keep their key, and the notice of
    * the link that answered stays, so that each of them can still show who answered.
    */
-  confirm(credentialId: string, formId: string, digest: string): { state: State } {
-    return this.#change(() => {
-      const form = this.#formOf(credentialId, formId)
+  confirm(credential: Credential, formId: string, digest: string): { state: State } {
+    return this.#changeOf(credential, () => {
+      const form = this.#formOf(credential.id, formId)
       if (!form.answer_hash) throw new Refusal("not_answered")
       if (form.answer_hash !== digest) throw new Refusal("conflict")
       if (form.state !== "answered") return { state: form.state }
@@ -276,9 +320,9 @@ export class Store {
     })
   }
 
-  withdraw(credentialId: string, formId: string): { state: State } {
-    return this.#change(() => {
-      const { state } = this.#formOf(credentialId, formId)
+  withdraw(credential: Credential, formId: string): { state: State } {
+    return this.#changeOf(credential, () => {
+      const { state } = this.#formOf(credential.id, formId)
       if (state === "answered") throw new Refusal("answered")
       this.#withdrawForm(formId)
       return { state: "withdrawn" }
@@ -286,9 +330,9 @@ export class Store {
   }
 
   /** One link stops. An answer that it sent stays, and the last link of an open form takes the form with it. */
-  withdrawLink(credentialId: string, formId: string, linkId: string): { state: State } {
-    return this.#change(() => {
-      const { state } = this.#formOf(credentialId, formId)
+  withdrawLink(credential: Credential, formId: string, linkId: string): { state: State } {
+    return this.#changeOf(credential, () => {
+      const { state } = this.#formOf(credential.id, formId)
       const found = this.#run(
         "UPDATE links SET key = NULL, withdrawn_at = coalesce(withdrawn_at, ?) WHERE id = ? AND form_id = ?",
         ...[this.#now(), linkId, formId],
@@ -310,7 +354,7 @@ export class Store {
 
   #formOf(credentialId: string, formId: string): FormRow {
     const form = this.#get<FormRow>(
-      "SELECT id, state, ends_at, answered_at, answered_link, answer_hash FROM forms WHERE id = ? AND credential_id = ?",
+      "SELECT id, state, ends_at, bytes, answered_at, answered_link, answer_hash FROM forms WHERE id = ? AND credential_id = ?",
       ...[formId, credentialId],
     )
     if (!form) throw new Refusal("not_found")
@@ -326,7 +370,7 @@ export class Store {
 
   #link(id: string): Link | null {
     return this.#get<Link>(
-      `SELECT links.id, form_id, opened_at, withdrawn_at, credential_id, state, ends_at, answered_at, answered_link, answer_hash
+      `SELECT links.id, form_id, opened_at, withdrawn_at, credential_id, state, ends_at, bytes, answered_at, answered_link, answer_hash
        FROM links JOIN forms ON forms.id = form_id WHERE links.id = ?`,
       id,
     )
@@ -339,6 +383,7 @@ export class Store {
     if (state === "answered") return this.#answeredView(link)
     if (link.opened_at === null)
       this.#change(() => {
+        this.#openLink(link.id)
         this.#run("UPDATE links SET opened_at = ? WHERE id = ?", this.#now(), link.id)
         this.#addEvent(link, "opened")
       })
@@ -453,12 +498,18 @@ export class Store {
     })
   }
 
+  /** Refuse a link that can send no answer, before its body arrives. The link that answered may repeat its answer. */
+  checkAnswer(link: Link): void {
+    if (link.answered_link !== link.id) this.#openLink(link.id)
+  }
+
   /** The first answer wins. The same answer again, for example after a lost response, gives the same result. */
   sendAnswer(link: Link, { answer, files }: AnswerPost): LinkView {
     const hash = sha256(answer).digest("base64url")
     return this.#change(() => {
       const now = this.#link(link.id)
-      if (now?.answered_link === link.id && now.answer_hash === hash && this.#stateFor(now) === "answered") return this.#answeredView(now)
+      // Also when the firm withdrew the link later: the person must hear that the answer arrived.
+      if (now?.answered_link === link.id && now.answer_hash === hash) return this.#answeredView(now)
       this.#openLink(link.id)
       const uploaded = this.#all<FileRow>("SELECT id FROM files WHERE link_id = ?", link.id).map((file) => file.id)
       if (files.some((id) => !uploaded.includes(id))) throw new Refusal("file_missing")
@@ -477,23 +528,47 @@ export class Store {
 
   // Deletion.
 
-  /** Delete each form 7 days after its end, each upload that no answer took, and each file with no row. */
-  sweep(): { forms: number; files: number } {
-    const now = this.#now()
-    const deleted = this.#change(() => {
-      const old = this.#dropFiles("form_id IN (SELECT id FROM forms WHERE delete_at <= ?)", now)
-      const unused = this.#dropFiles(
-        "created_at <= ? AND form_id IN (SELECT id FROM forms WHERE state = 'open')",
-        now - this.limits.uploadHours * HOUR,
-      )
-      const forms = this.#run("DELETE FROM forms WHERE delete_at <= ?", now)
-      return { forms, files: old + unused }
-    })
+  /**
+   * Delete each form 7 days after its end, each upload that no answer took, and each file with no row. An answer that the firm did not
+   * confirm goes too, and the firm gets the event "expired".
+   */
+  sweep(): Swept {
+    const clockJumped = this.#clockJumped()
+    const deleted = clockJumped ? { forms: 0, files: 0, answersLost: 0 } : this.#change(() => this.#deleteOld())
     const known = new Set(this.#all<FileRow>("SELECT stored_as FROM files").map((file) => file.stored_as))
     for (const upload of this.#uploads) known.add(upload.storedAs)
     const lost = readdirSync(this.#folder).filter((name) => !known.has(name))
     this.#deleteFromDisk(lost)
-    return { forms: deleted.forms, files: deleted.files + lost.length }
+    return { ...deleted, files: deleted.files + lost.length, clockJumped }
+  }
+
+  /** A wrong clock must not delete what is still needed: after a jump ahead, one sweep deletes nothing, and the next one goes on. */
+  #clockJumped(): boolean {
+    const now = { wall: this.#now(), monotonic: this.#monotonic() }
+    const ahead = now.wall - this.#lastSweep.wall - (now.monotonic - this.#lastSweep.monotonic)
+    this.#lastSweep = now
+    this.#change(() => {
+      if (!this.#run("UPDATE sweeps SET last_at = ?", now.wall)) this.#run("INSERT INTO sweeps VALUES (?)", now.wall)
+    })
+    return ahead > CLOCK_JUMP
+  }
+
+  #deleteOld(): { forms: number; files: number; answersLost: number } {
+    const now = this.#now()
+    const answers = this.#all<{ credential_id: string; form_id: string; id: string }>(
+      "SELECT credential_id, id AS form_id, answered_link AS id FROM forms WHERE delete_at <= ? AND state = 'answered'",
+      now,
+    )
+    const old = this.#dropFiles("form_id IN (SELECT id FROM forms WHERE delete_at <= ?)", now)
+    const unused = this.#dropFiles(
+      "created_at <= ? AND form_id IN (SELECT id FROM forms WHERE state = 'open')",
+      now - this.limits.uploadHours * HOUR,
+    )
+    this.#run("DELETE FROM events WHERE form_id IN (SELECT id FROM forms WHERE delete_at <= ?)", now)
+    this.#run("DELETE FROM events WHERE type = 'expired' AND at <= ?", now - this.limits.expiredEventDays * DAY)
+    const forms = this.#run("DELETE FROM forms WHERE delete_at <= ?", now)
+    for (const answer of answers) this.#addEvent(answer, "expired")
+    return { forms, files: old + unused, answersLost: answers.length }
   }
 
   /** Delete the rows of these uploads, in a change. The files go after its commit: a crash between the two leaves files for `sweep`. */
@@ -514,7 +589,7 @@ export class Store {
     closeSync(folder)
   }
 
-  #addEvent(link: Link, type: "opened" | "answered"): void {
+  #addEvent(link: { credential_id: string; form_id: string; id: string }, type: "opened" | "answered" | "expired"): void {
     const { last_event: seq } = this.#get<{ last_event: number }>(
       "UPDATE credentials SET last_event = last_event + 1 WHERE id = ? RETURNING last_event",
       link.credential_id,

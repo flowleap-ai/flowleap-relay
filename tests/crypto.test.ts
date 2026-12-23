@@ -1,7 +1,7 @@
 import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { test } from "node:test"
-import { fromBase64url, toBase64url } from "../src/crypto/bytes.ts"
+import { concat, fromBase64url, toBase64url } from "../src/crypto/bytes.ts"
 import { derive, label, openBox, pack, sealBox, unpack } from "../src/crypto/box.ts"
 import { open, seal } from "../src/crypto/hpke.ts"
 import {
@@ -25,11 +25,14 @@ import { changed, collect, inParts } from "./support/bytes.ts"
 const hex = (text: string) => new Uint8Array(Buffer.from(text, "hex"))
 const text = (words: string) => new TextEncoder().encode(words)
 
+const END = "2026-12-21T17:00:00.000Z"
+
 async function sealedForm(recipients = ["Person One", "Person Two"]) {
   const keys = await newFirmKeys()
   const formId = newId()
   const sealed = await sealForm({
     formId,
+    endsAt: END,
     firmPublicKey: keys.publicKey,
     content: { note: "Which claims?", questions: [{ id: "q1", kind: "choice" }] },
     recipients: recipients.map((answeredBy) => ({ notice: { answeredBy, writeTo: "Person Zero" } })),
@@ -78,6 +81,8 @@ test("each link opens the form, and each link has its own secret, id and key", a
     const opened = await openForm({ formId, secret: link.secret, key: link.key, form: sealed.form })
     assert.deepEqual(opened.content, { note: "Which claims?", questions: [{ id: "q1", kind: "choice" }] })
     assert.equal(opened.firmPublicKey, keys.publicKey)
+    assert.equal(opened.endsAt, END, "the end date of the firm, not of the relay")
+    assert.equal(fromBase64url(link.secret).length, 32, "a secret of 256 bits")
     assert.equal(await digest(fromBase64url(await linkToken(formId, link.secret))), link.id)
   }
   assert.notEqual(first.secret, second.secret)
@@ -197,6 +202,9 @@ test("a file that was cut, changed, reordered or moved does not open", async () 
   const chunk = 65_536 + 16
   await opens(sealed)
   await assert.rejects(opens(sealed.slice(0, 1 + 2 * chunk)), "cut at the end of a chunk")
+  await assert.rejects(opens(sealed.slice(0, 1 + 2 * chunk), place, { ...entry, size: 131_072 }), "cut, with a size that fits")
+  await assert.rejects(opens(new Uint8Array([...sealed, 0])), "one byte more")
+  await assert.rejects(opens(new Uint8Array([...sealed, ...sealed.slice(1, 1 + chunk)])), "one chunk more")
   await assert.rejects(opens(sealed.slice(0, -1)), "cut by one byte")
   await assert.rejects(opens(sealed.slice(0, 1)), "only the version")
   await assert.rejects(opens(new Uint8Array(0)), "nothing")
@@ -210,6 +218,83 @@ test("a file that was cut, changed, reordered or moved does not open", async () 
   await assert.rejects(opens(sealed, { ...place, linkId: newId() }), "another link")
   await assert.rejects(opens(sealed, place, { ...entry, id: newId() }), "another file")
   await assert.rejects(opens(sealed, place, { ...entry, size: 199_999 }), "another size")
+})
+
+test("a file that comes in one part opens as fast as in small parts", async () => {
+  const place = { formId: newId(), linkId: newId() }
+  const { entry, bytes } = await sealFile({ ...place, file: new File([new Uint8Array(25 * 1024 * 1024)], "a.bin") })
+  const sealed = await collect(bytes)
+  const best = async (part: number) => {
+    const times = []
+    for (let round = 0; round < 3; round++) {
+      const started = performance.now()
+      for await (const _ of openFile({ ...place, entry, bytes: inParts(sealed, part) }));
+      times.push(performance.now() - started)
+    }
+    return Math.min(...times)
+  }
+  const [small, whole] = [await best(65_536), await best(sealed.length)]
+  assert.ok(whole < 4 * small, `${whole.toFixed(0)} ms in one part, ${small.toFixed(0)} ms in small parts`)
+})
+
+test("an answer that is sealed well and is no answer does not open", async () => {
+  const { formId, keys, first } = await sealedForm()
+  const file = { id: newId(), key: "k".repeat(43), name: "a.pdf", type: "application/pdf", size: 1 }
+  const open = async (answer: unknown) => {
+    // The sender is a program with the link, not our page: it seals what it wants.
+    const curve = label("answer", formId, first.id)
+    const { enc, ciphertext } = await seal({
+      ...{ info: curve, aad: curve, pskId: label("link", first.id), psk: await derive(fromBase64url(first.secret), "answer", formId) },
+      ...{ publicKey: fromBase64url(keys.publicKey), plaintext: pack(answer, 4096) },
+    })
+    return openAnswer({ formId, secret: first.secret, keys, sealed: concat(new Uint8Array([1]), enc, ciphertext) })
+  }
+  assert.deepEqual(await open({ values: { q: 1 }, files: [file], more: "x" }), { values: { q: 1 }, files: [file] })
+  const files: [string, unknown][] = [
+    ["a path as the id", { ...file, id: "../../../v1/events" }],
+    ["an id with a line break", { ...file, id: `${"a".repeat(21)}\n` }],
+    ["a number as the id", { ...file, id: 5 }],
+    ["a short key", { ...file, key: "k" }],
+    ["no name", { ...file, name: undefined }],
+    ["a very long name", { ...file, name: "a".repeat(1001) }],
+    ["a type that is no text", { ...file, type: {} }],
+    ["a size that is no number", { ...file, size: "1" }],
+    ["a size below zero", { ...file, size: -1 }],
+    ["a size with a part", { ...file, size: 1.5 }],
+    ["no file", null],
+  ]
+  for (const [what, bad] of files) await assert.rejects(open({ values: {}, files: [bad] }), /not an answer/, what)
+  await assert.rejects(open({ values: {}, files: [file, file] }), /not an answer/, "one id twice")
+  const many = Array.from({ length: 101 }, () => ({ ...file, id: newId() }))
+  await assert.rejects(open({ values: {}, files: many }), /not an answer/, "101 files")
+  for (const bad of [null, [], "x", {}, { values: {} }, { values: [], files: [] }, { values: null, files: [] }, { values: {}, files: {} }])
+    await assert.rejects(open(bad), /not an answer/, JSON.stringify(bad))
+  const wrong = { values: {}, files: [{ ...file, id: "x" }] }
+  await assert.rejects(sealAnswer({ formId, secret: first.secret, firmPublicKey: keys.publicKey, answer: wrong }), /not an answer/)
+})
+
+test("a form and a notice with other fields do not open", async () => {
+  const { formId, first, second } = await sealedForm()
+  const keyOf = async (link: typeof first) =>
+    (await openBox(await derive(fromBase64url(link.secret), "link key", formId), label("link key", formId, link.id), link.key)).slice(0, 32)
+  const contentKey = await keyOf(first)
+  const noticePlace = label("notice", formId, first.id)
+  for (const bad of [null, {}, { answeredBy: 1, writeTo: "x" }, { answeredBy: "x" }]) {
+    const notice = await sealBox(await derive(contentKey, "notice", formId), noticePlace, pack(bad, 256))
+    await assert.rejects(openNotice({ formId, secret: second.secret, key: second.key, answeredLinkId: first.id, notice }), /not a notice/)
+  }
+  const good = { firmPublicKey: (await newFirmKeys()).publicKey, endsAt: END, content: null }
+  for (const bad of [
+    { ...good, firmPublicKey: "x" },
+    { ...good, endsAt: "soon" },
+    { ...good, endsAt: 5 },
+    { firmPublicKey: good.firmPublicKey, endsAt: END },
+  ]) {
+    const form = await sealBox(await derive(contentKey, "form", formId), label("form", formId), pack(bad, 4096))
+    const plain = concat(contentKey, fromBase64url(await digest(form)))
+    const key = await sealBox(await derive(fromBase64url(first.secret), "link key", formId), label("link key", formId, first.id), plain)
+    await assert.rejects(openForm({ formId, secret: first.secret, key, form }), /not a form/)
+  }
 })
 
 test("the address of a link holds the secret only after the #", async () => {

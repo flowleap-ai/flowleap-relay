@@ -47,7 +47,7 @@ export function pack(value: unknown, block: number): Bytes {
   return packed
 }
 
-export function unpack<T>(packed: Bytes): T {
+export function unpack(packed: Bytes): unknown {
   const length = new DataView(packed.buffer, packed.byteOffset).getUint32(0)
   return JSON.parse(new TextDecoder().decode(packed.subarray(4, 4 + length)))
 }

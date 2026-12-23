@@ -1,12 +1,11 @@
 import assert from "node:assert/strict"
 import { readdirSync } from "node:fs"
-import { connect } from "node:net"
 import { join } from "node:path"
 import { test } from "node:test"
 import { setTimeout as wait } from "node:timers/promises"
 import { linkToken, newId, sealedFileSize, toBase64url } from "../src/crypto/index.ts"
 import { DEFAULT_LIMITS, limitsFrom } from "../src/limits.ts"
-import { Person, type TestRelay, testRelay } from "./support/relay.ts"
+import { type Firm, halfRequest, Person, type SentForm, type TestRelay, testRelay } from "./support/relay.ts"
 
 const stored = (relay: TestRelay) => readdirSync(join(relay.data, "files")).length
 const blob = (size: number) => new Blob([new Uint8Array(size)])
@@ -111,7 +110,8 @@ test("a full disk refuses new forms and files, and still takes the answer", asyn
   assert.equal((await anna.answer({ q1: "a" })).status, 200)
 })
 
-test("guesses of a link or of a credential are stopped, per address", async (t) => {
+test("guesses of a link or of a credential are stopped, per address and for one minute", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] })
   const relay = await testRelay(t, { failuresPerAddress: 3 }, { proxyHops: 1 })
   const firm = relay.firm()
   const sent = await firm.send()
@@ -126,7 +126,9 @@ test("guesses of a link or of a credential are stopped, per address", async (t) 
   assert.equal((await good.call("GET", "")).status, 429, "after too many guesses the relay does not say which guess is right")
   assert.equal((await guess("/link", "203.0.113.6")).status, 404, "another address")
   assert.equal((await guess("/link", "203.0.113.5, 203.0.113.7")).status, 404, "the part that a caller can write itself does not count")
-  relay.clock.now += 60_000
+  // The clock on the wall goes back: the limit must still end after one real minute.
+  relay.clock.now -= 3_600_000
+  t.mock.timers.tick(60_000)
   assert.equal((await good.call("GET", "")).status, 200)
 })
 
@@ -158,26 +160,12 @@ test("the requests of an address, and the requests and posts of a credential", a
   assert.equal((await open()).headers.get("retry-after"), "60")
 })
 
-/** An upload that sends its head and a part of its body, and then nothing. */
-async function startUpload(relay: TestRelay, person: Person, options: { length?: number; send?: number } = {}) {
+/** An upload that sends a half of its body, and then nothing. */
+async function startUpload(relay: TestRelay, person: Person, send = 50_000) {
   const token = await linkToken(person.sent.formId, person.link.secret)
-  const socket = connect(Number(new URL(relay.url).port), "127.0.0.1")
-  const closed = new Promise<string>((done) => {
-    let text = ""
-    socket.on("data", (part) => (text += part)).on("error", () => {})
-    socket.on("close", () => done(text))
-  })
-  const head = [
-    `PUT /v1/link/files/${newId()} HTTP/1.1`,
-    "Host: relay",
-    "Connection: close",
-    `Authorization: Bearer ${token}`,
-    `Content-Length: ${options.length ?? 100_000}`,
-  ]
-  socket.write(`${head.join("\r\n")}\r\n\r\n`)
-  socket.write(new Uint8Array(options.send ?? 50_000))
+  const { socket, reply } = await halfRequest(relay.url, token, `PUT /v1/link/files/${newId()}`, { length: 100_000, send })
   while (stored(relay) === 0) await wait(5)
-  return { socket, closed }
+  return { socket, closed: reply }
 }
 
 async function nothingStored(relay: TestRelay) {
@@ -235,6 +223,107 @@ test("two uploads with one file id at the same time keep one file", async (t) =>
   const different = await Promise.all(contents.map((content) => anna.call("PUT", `/files/${next}`, content)))
   assert.deepEqual(different.map((reply) => reply.status).sort(), [201, 409])
   assert.equal(stored(relay), 2)
+})
+
+const ANSWER = "POST /v1/link/answer"
+const tokenOf = (sent: SentForm, place = 0) => linkToken(sent.formId, sent.links[place]!.secret)
+const busy = { status: 503, body: { error: "busy" } }
+
+/** Repeat a call until it is no longer busy: the relay sees the end of a connection a moment later. */
+async function untilFree(call: () => Promise<{ status: number }>): Promise<number> {
+  for (let round = 0; round < 200; round++) {
+    const { status } = await call()
+    if (status !== 503) return status
+    await wait(5)
+  }
+  return 503
+}
+
+test("a link that can send no answer hears it before the relay reads a byte of the answer", async (t) => {
+  const relay = await testRelay(t)
+  const firm = relay.firm()
+  const [withdrawn, answered] = [await firm.send(), await firm.send()]
+  await firm.call("DELETE", `/forms/${withdrawn.formId}/links/${withdrawn.links[0]!.id}`)
+  await new Person(relay.url, answered, 1).answer({ q1: "a" })
+  for (const [sent, status] of [
+    [withdrawn, 410],
+    [answered, 409],
+  ] as const) {
+    const { reply, socket } = await halfRequest(relay.url, await tokenOf(sent), ANSWER, { length: 1_390_000 })
+    const first = await Promise.race([
+      reply,
+      new Promise((done) => socket.once("data", (part) => done(String(part)))),
+      wait(2000, "nothing"),
+    ])
+    assert.match(String(first), new RegExp(`^HTTP/1.1 ${status}`))
+    socket.destroy()
+  }
+})
+
+test("a link sends one answer at a time", async (t) => {
+  const relay = await testRelay(t)
+  const sent = await relay.firm().send()
+  const [anna, tom] = [new Person(relay.url, sent, 0), new Person(relay.url, sent, 1)]
+  const open = await halfRequest(relay.url, await tokenOf(sent), ANSWER, { length: 10_000, send: 100 })
+  await wait(50)
+  assert.deepEqual(await anna.answer({ q1: "a" }), busy)
+  open.socket.destroy()
+  assert.equal(await untilFree(() => anna.answer({ q1: "a" })), 200)
+  assert.equal((await tom.answer({ q1: "b" })).status, 409)
+})
+
+test("the open bodies of one firm have a share of the memory, and all firms together have a limit", async (t) => {
+  const relay = await testRelay(t, { memoryPerCredential: 20_000, memoryBytes: 42_000 })
+  const firms = [relay.firm(), relay.firm(), relay.firm()] as [Firm, Firm, Firm]
+  const hold = async (firm: Firm) =>
+    halfRequest(relay.url, await tokenOf(await firm.send({ names: ["one"] })), ANSWER, { length: 19_000, send: 100 })
+  const [mine, next] = [await firms[0].seal(), await firms[1].seal()]
+  const held = [await hold(firms[0])]
+  await wait(50)
+  const post = (firm: Firm, form: SentForm) => firm.call("PUT", `/forms/${form.formId}`, form.post)
+  assert.deepEqual(await post(firms[0], mine), busy, "the share of the firm")
+  assert.equal((await post(firms[1], next)).status, 201, "another firm goes on")
+  held.push(await hold(firms[1]))
+  await wait(50)
+  const third = await firms[2].seal()
+  assert.deepEqual(await post(firms[2], third), busy, "the limit of the process")
+  for (const { socket } of held) socket.destroy()
+  assert.equal(await untilFree(() => post(firms[2], third)), 201)
+  assert.equal(await untilFree(() => post(firms[0], mine)), 201)
+})
+
+test("answers of the relay that nobody reads also count", async (t) => {
+  const relay = await testRelay(t, { memoryPerCredential: 12_000_000 })
+  const firm = relay.firm()
+  const { formId, post, links, ...rest } = await firm.seal({ names: ["one"] })
+  await firm.call("PUT", `/forms/${formId}`, { ...post, form: toBase64url(new Uint8Array(4_000_000)) })
+  const token = await tokenOf({ formId, post, links, ...rest })
+  const open = await Promise.all(Array.from({ length: 6 }, () => halfRequest(relay.url, token, "GET /v1/link", { length: 0 })))
+  const heads = await Promise.all(
+    open.map(({ socket }) => new Promise<string>((done) => socket.once("data", (part) => (socket.pause(), done(String(part)))))),
+  )
+  const statuses = heads.map((head) => head.slice(9, 12)).sort()
+  assert.deepEqual(statuses, ["200", "200", "503", "503", "503", "503"])
+  assert.match(heads.find((head) => head.startsWith("HTTP/1.1 503"))!, /retry-after: 5/)
+  for (const { socket } of open) socket.destroy()
+  const read = () => fetch(`${relay.url}/v1/link`, { headers: { authorization: `Bearer ${token}` } })
+  assert.equal(await untilFree(read), 200)
+})
+
+test("one body that is larger than the share still goes through alone", async (t) => {
+  const relay = await testRelay(t, { memoryPerCredential: 100, memoryBytes: 100 })
+  const firm = relay.firm()
+  await firm.send()
+})
+
+test("a request that takes too long is closed, also when it sends a byte now and then", async (t) => {
+  const relay = await testRelay(t, { requestSeconds: 1 })
+  const sent = await relay.firm().send()
+  const upload = await startUpload(relay, new Person(relay.url, sent, 0))
+  const drip = setInterval(() => upload.socket.write("x"), 200)
+  t.after(() => clearInterval(drip))
+  assert.match(String(await Promise.race([upload.closed, wait(15_000, "still open")])), /^HTTP\/1.1 408/)
+  await nothingStored(relay)
 })
 
 test("a body with no length is refused", async (t) => {

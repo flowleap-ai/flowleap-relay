@@ -1,8 +1,9 @@
 // The crypto of client forms. The firm server (Node) and the page of the person (a browser) use this one module, with WebCrypto and no
-// package. PROTOCOL.md says who holds which key. The relay itself uses only `digest`.
+// package. PROTOCOL.md says who holds which key. The relay itself uses only `sealedFileSize`.
 import { type Bytes, concat, fromBase64url, toBase64url } from "./bytes.ts"
 import { checkVersion, derive, label, openBox, pack, sealBox, unpack, VERSION } from "./box.ts"
 import * as hpke from "./hpke.ts"
+import { checkAnswer, checkForm, checkNotice } from "./shapes.ts"
 
 export { type Bytes, fromBase64url, toBase64url } from "./bytes.ts"
 
@@ -24,6 +25,9 @@ export type Notice = { answeredBy: string; writeTo: string }
 
 /** One file of an answer. It travels inside the sealed answer, so the relay never sees the name, the type or the key. */
 export type FileEntry = { id: Id; key: string; name: string; type: string; size: number }
+
+/** `endsAt` is the end date as the firm wrote it. The end date that the relay gives is only the word of the relay. */
+export type OpenedForm = { firmPublicKey: string; endsAt: string; content: unknown }
 
 export type Answer = { values: Record<string, unknown>; files: FileEntry[] }
 
@@ -65,14 +69,16 @@ export function readLinkAddress(address: string): { formId: Id; secret: string }
 export async function sealForm(input: {
   formId: Id
   firmPublicKey: string
+  /** The same ISO time as in the post to the relay. */
+  endsAt: string
   content: unknown
   recipients: { notice: Notice }[]
 }): Promise<{ form: Bytes; links: SealedLink[] }> {
-  const { formId, firmPublicKey, content, recipients } = input
+  const { formId, firmPublicKey, endsAt, content, recipients } = input
   const contentKey = random(32)
   const formKey = await derive(contentKey, "form", formId)
   const noticeKey = await derive(contentKey, "notice", formId)
-  const form = await sealBox(formKey, label("form", formId), pack({ firmPublicKey, content }, FORM_BLOCK))
+  const form = await sealBox(formKey, label("form", formId), pack(checkForm({ firmPublicKey, endsAt, content }), FORM_BLOCK))
   const formDigest = fromBase64url(await digest(form))
   const links = await Promise.all(
     recipients.map(async ({ notice }) => {
@@ -98,16 +104,16 @@ async function openLinkKey({ formId, secret, key }: OfLink): Promise<{ contentKe
   return { contentKey: plain.slice(0, 32), formDigest: toBase64url(plain.slice(32)) }
 }
 
-export async function openForm(input: OfLink & { form: Bytes }): Promise<{ firmPublicKey: string; content: unknown }> {
+export async function openForm(input: OfLink & { form: Bytes }): Promise<OpenedForm> {
   const { contentKey, formDigest } = await openLinkKey(input)
   if ((await digest(input.form)) !== formDigest) throw new Error("this is not the form that the firm sent to this link")
-  return unpack(await openBox(await derive(contentKey, "form", input.formId), label("form", input.formId), input.form))
+  return checkForm(unpack(await openBox(await derive(contentKey, "form", input.formId), label("form", input.formId), input.form)))
 }
 
 export async function openNotice(input: OfLink & { answeredLinkId: Id; notice: Bytes }): Promise<Notice> {
   const { contentKey } = await openLinkKey(input)
   const place = label("notice", input.formId, input.answeredLinkId)
-  return unpack(await openBox(await derive(contentKey, "notice", input.formId), place, input.notice))
+  return checkNotice(unpack(await openBox(await derive(contentKey, "notice", input.formId), place, input.notice)))
 }
 
 /** The bytes that the relay stores for a file of `size` bytes. */
@@ -167,12 +173,14 @@ export async function* openFile(input: {
       rest = rest.slice(1)
       started = true
     }
-    while (chunk < total && rest.length >= sealedLength()) {
-      const end = sealedLength()
-      yield new Uint8Array(await crypto.subtle.decrypt(chunkAlgorithm(input, entry, chunk), key, rest.slice(0, end)))
-      rest = rest.slice(end)
+    let at = 0
+    while (chunk < total && rest.length - at >= sealedLength()) {
+      const sealed = rest.subarray(at, at + sealedLength())
+      yield new Uint8Array(await crypto.subtle.decrypt(chunkAlgorithm(input, entry, chunk), key, sealed))
+      at += sealed.length
       chunk++
     }
+    rest = rest.slice(at)
   }
   if (chunk !== total || rest.length) throw new Error("the file does not have the length that the answer says")
 }
@@ -186,14 +194,18 @@ async function ofAnswer(formId: Id, secret: string) {
   return { info: place, aad: place, psk: await derive(fromBase64url(secret), "answer", formId), pskId: label("link", linkId) }
 }
 
-/** Seal an answer for the firm. The caller cannot open the result again. */
+/** Seal an answer for the firm. The caller cannot open the result again. An answer has at most 100 files. */
 export async function sealAnswer(input: { formId: Id; secret: string; firmPublicKey: string; answer: Answer }): Promise<Bytes> {
   const shared = await ofAnswer(input.formId, input.secret)
-  const plaintext = pack(input.answer, ANSWER_BLOCK)
+  const plaintext = pack(checkAnswer(input.answer), ANSWER_BLOCK)
   const { enc, ciphertext } = await hpke.seal({ ...shared, publicKey: fromBase64url(input.firmPublicKey), plaintext })
   return concat(new Uint8Array([VERSION]), enc, ciphertext)
 }
 
+/**
+ * Open an answer. Its form is checked: an id is safe in a path. The values, and the name and the type of a file, are the words of the sender:
+ * check them against the questions, and never use a name as a path.
+ */
 export async function openAnswer(input: { formId: Id; secret: string; keys: FirmKeys; sealed: Bytes }): Promise<Answer> {
   checkVersion(input.sealed)
   const recipient = {
@@ -202,5 +214,5 @@ export async function openAnswer(input: { formId: Id; secret: string; keys: Firm
   }
   const shared = await ofAnswer(input.formId, input.secret)
   const enc = input.sealed.slice(1, ANSWER_HEAD)
-  return unpack(await hpke.open({ ...shared, recipient, enc, ciphertext: input.sealed.slice(ANSWER_HEAD) }))
+  return checkAnswer(unpack(await hpke.open({ ...shared, recipient, enc, ciphertext: input.sealed.slice(ANSWER_HEAD) })))
 }

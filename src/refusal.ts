@@ -7,6 +7,7 @@ export const REFUSALS = {
   conflict: 409,
   file_missing: 409,
   not_answered: 409,
+  unknown_place: 409,
   closed: 410,
   gone: 410,
   length_required: 411,
@@ -14,6 +15,7 @@ export const REFUSALS = {
   too_large: 413,
   too_many_requests: 429,
   fault: 500,
+  busy: 503,
   relay_full: 503,
 } as const
 

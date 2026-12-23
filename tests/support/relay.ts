@@ -1,3 +1,4 @@
+import { connect, type Socket } from "node:net"
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
@@ -34,7 +35,8 @@ export type TestRelay = {
   data: string
   store: Store
   logs: string[]
-  clock: { now: number }
+  /** `now` is the time on the wall. `jumped` is the part of it that did not really pass. */
+  clock: { now: number; jumped: number }
   firm: () => Firm
 }
 
@@ -42,8 +44,13 @@ export type TestRelay = {
 export async function testRelay(t: TestContext, limits: Partial<Limits> = {}, options: { proxyHops?: number } = {}): Promise<TestRelay> {
   const data = dataFolder(t)
   const logs: string[] = []
-  const clock = { now: Date.parse("2026-12-01T10:00:00Z") }
-  const store = new Store({ data, limits: { ...DEFAULT_LIMITS, ...limits }, now: () => clock.now })
+  const clock = { now: Date.parse("2026-12-01T10:00:00Z"), jumped: 0 }
+  const store = new Store({
+    data,
+    limits: { ...DEFAULT_LIMITS, ...limits },
+    now: () => clock.now,
+    monotonic: () => clock.now - clock.jumped,
+  })
   const running = await startRelay({
     store,
     port: 0,
@@ -52,7 +59,11 @@ export async function testRelay(t: TestContext, limits: Partial<Limits> = {}, op
     log: (line) => logs.push(line),
     now: () => clock.now,
   })
-  t.after(() => running.close())
+  // A test that fails can leave a request open. The stop of the relay waits for it, so the test would hang and not fail.
+  t.after(() => {
+    for (const socket of sockets) socket.destroy()
+    return running.close()
+  })
   const url = `http://127.0.0.1:${running.port}`
   return { url, data, store, logs, clock, firm: () => new Firm(url, store.createCredential(), () => clock.now) }
 }
@@ -94,14 +105,16 @@ export class Firm {
     const formId = newId()
     const keys = options.keys ?? (await newFirmKeys())
     const names = options.names ?? ["Person One", "Person Two"]
+    const endsAt = new Date(this.now() + (options.days ?? 30) * DAY).toISOString()
     const { form, links } = await sealForm({
       formId,
+      endsAt,
       firmPublicKey: keys.publicKey,
       content: options.content ?? { note: "Which claims?" },
       recipients: names.map((answeredBy) => ({ notice: { answeredBy, writeTo: "Person Zero" } })),
     })
     const post = {
-      endsAt: new Date(this.now() + (options.days ?? 30) * DAY).toISOString(),
+      endsAt,
       form: toBase64url(form),
       links: links.map((link) => ({ id: link.id, key: toBase64url(link.key), notice: toBase64url(link.notice) })),
     }
@@ -164,4 +177,37 @@ export function wholeStore(data: string): Buffer {
 export function holds(store: Buffer, value: Uint8Array): boolean {
   const middle = Math.floor(value.length / 2)
   return [value.slice(0, 24), value.slice(middle, middle + 24), value.slice(-24)].some((part) => store.includes(Buffer.from(part)))
+}
+
+const sockets = new Set<Socket>()
+
+/** A request that sends its head and the first bytes of its body, and then nothing. `reply` is all that comes back until the close. */
+export async function halfRequest(
+  url: string,
+  bearer: string,
+  route: string,
+  body: { length: number; send?: number; forwarded?: string },
+): Promise<{ socket: Socket; reply: Promise<string> }> {
+  const { hostname, port } = new URL(url)
+  const socket = connect(Number(port), hostname)
+  sockets.add(socket)
+  const reply = new Promise<string>((done) => {
+    let text = ""
+    socket.on("data", (part) => (text += part)).on("error", () => {})
+    socket.on("close", () => {
+      sockets.delete(socket)
+      done(text)
+    })
+  })
+  const head = [
+    `${route} HTTP/1.1`,
+    "Host: relay",
+    "Connection: close",
+    `Authorization: Bearer ${bearer}`,
+    `Content-Length: ${body.length}`,
+  ]
+  if (body.forwarded) head.push(`X-Forwarded-For: ${body.forwarded}`)
+  socket.write(`${head.join("\r\n")}\r\n\r\n`)
+  if (body.send) socket.write(new Uint8Array(body.send).fill(32))
+  return { socket, reply }
 }

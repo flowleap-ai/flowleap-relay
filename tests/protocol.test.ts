@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
+import { setTimeout as wait } from "node:timers/promises"
 import { digest, fromBase64url, newId, openAnswer, openFile, openForm, openNotice, toBase64url } from "../src/crypto/index.ts"
 import { changed, collect, inParts } from "./support/bytes.ts"
-import { DAY, Firm, Person, testRelay } from "./support/relay.ts"
+import { DAY, Firm, halfRequest, Person, testRelay } from "./support/relay.ts"
 
 test("a form goes out, an answer with files comes back, and the firm confirms it", async (t) => {
   const relay = await testRelay(t)
@@ -16,7 +17,7 @@ test("a form goes out, an answer with files comes back, and the firm confirms it
   assert.equal(open.state, "open")
   assert.equal(open.endsAt, sent.post.endsAt)
   const form = await openForm({ formId, secret: anna.link.secret, key: fromBase64url(open.key), form: fromBase64url(open.form) })
-  assert.deepEqual(form, { firmPublicKey: keys.publicKey, content: { note: "Which claims?" } })
+  assert.deepEqual(form, { firmPublicKey: keys.publicKey, endsAt: sent.post.endsAt, content: { note: "Which claims?" } })
 
   const upload = await anna.upload("the signed power")
   assert.equal(upload.reply.status, 201)
@@ -306,6 +307,64 @@ test("the firm reads events in pages, each event once, also after other firms ha
   assert.deepEqual([second.events.length, second.next, second.more], [1, 3, false])
   assert.deepEqual((await firm.call("GET", "/events?after=3")).body, { events: [], next: 3, more: false })
   assert.equal((await firm.call("GET", "/events?after=-1")).status, 400)
+})
+
+test("a place in the events that the relay never gave is refused, and the firm starts again", async (t) => {
+  const relay = await testRelay(t)
+  const firm = relay.firm()
+  await new Person(relay.url, await firm.send(), 0).call("GET", "")
+  assert.equal((await firm.call("GET", "/events?after=1")).status, 200)
+  assert.deepEqual(await firm.call("GET", "/events?after=2"), { status: 409, body: { error: "unknown_place" } })
+  assert.equal((await firm.events(0)).length, 1)
+})
+
+test("a credential that ends or is renewed while a body arrives writes nothing", async (t) => {
+  const relay = await testRelay(t)
+  for (const change of ["end", "renew"]) {
+    const firm = relay.firm()
+    const id = firm.credential.split(".")[1]!
+    const answered = await firm.send()
+    await new Person(relay.url, answered, 0).answer({ q1: "a" })
+    const { body } = await firm.call("GET", `/forms/${answered.formId}/answer`)
+    const next = await firm.seal()
+    const calls: [string, string][] = [
+      [`PUT /v1/forms/${next.formId}`, JSON.stringify(next.post)],
+      [`POST /v1/forms/${answered.formId}/confirm`, JSON.stringify({ digest: await digest(fromBase64url(body.answer)) })],
+    ]
+    const open = await Promise.all(calls.map(([route, text]) => halfRequest(relay.url, firm.credential, route, { length: text.length })))
+    await wait(50)
+    const now = change === "end" ? null : new Firm(relay.url, relay.store.renewCredential(id), firm.now)
+    if (!now) relay.store.endCredential(id, { deleteAnswers: true })
+    open.forEach(({ socket }, at) => socket.write(calls[at]![1]))
+    for (const { reply } of open) assert.match(await reply, /^HTTP\/1.1 401/, change)
+    if (now) {
+      assert.equal((await now.call("GET", `/forms/${next.formId}/answer`)).status, 404, "the post")
+      assert.equal((await now.call("GET", `/forms/${answered.formId}/answer`)).status, 200, "the confirmation")
+    }
+    assert.equal(relay.store.credentials().find((row) => row.id === id)!.forms, now ? 1 : 0)
+  }
+})
+
+test("a person cannot delete the upload of another link", async (t) => {
+  const relay = await testRelay(t)
+  const sent = await relay.firm().send()
+  const [anna, tom] = [new Person(relay.url, sent, 0), new Person(relay.url, sent, 1)]
+  const { entry } = await anna.upload("of Anna")
+  assert.equal((await tom.call("DELETE", `/files/${entry.id}`)).status, 204)
+  assert.equal((await anna.answer({}, [entry])).status, 200)
+})
+
+test("a repeated answer hears that it is stored, also after the firm withdrew its link", async (t) => {
+  const relay = await testRelay(t)
+  const firm = relay.firm()
+  const sent = await firm.send()
+  const anna = new Person(relay.url, sent, 0)
+  const body = await anna.seal({ q1: "a" })
+  const first = await anna.call("POST", "/answer", body)
+  await firm.call("DELETE", `/forms/${sent.formId}/links/${anna.link.id}`)
+  assert.deepEqual(await anna.call("POST", "/answer", body), first)
+  assert.equal((await anna.answer({ q1: "b" })).status, 410)
+  assert.equal((await anna.call("GET", "")).body.state, "closed")
 })
 
 test("a post that is not a form is refused", async (t) => {

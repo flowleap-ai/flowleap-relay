@@ -5,7 +5,9 @@ import { join } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { test } from "node:test"
 import { digest, fromBase64url, linkToken } from "../src/crypto/index.ts"
+import { DEFAULT_LIMITS } from "../src/limits.ts"
 import { startRelay } from "../src/server.ts"
+import { Store } from "../src/store.ts"
 import { DAY, holds, Person, type TestRelay, testRelay, wholeStore } from "./support/relay.ts"
 
 const WORDS = {
@@ -124,13 +126,107 @@ test("7 days after the end each trace of a form is gone, also an answer that nob
   relay.store.sweep()
   const after = wholeStore(relay.data)
   for (const value of [sent.form, fromBase64url(answer.answer), sent.links[1]!.key, sent.links[0]!.notice]) assert.ok(!holds(after, value))
-  for (const id of [sent.formId, ...sent.links.map((link) => link.id)]) assert.ok(!after.includes(id), "an id")
+  assert.ok(!after.includes(sent.links[1]!.id), "an id")
   assert.deepEqual(files(relay), [])
-  assert.deepEqual(await firm.events(), [])
+  assert.deepEqual(await firm.events(), [{ type: "expired", formId: sent.formId, linkId: sent.links[0]!.id }], "the firm hears of the loss")
   assert.equal((await new Person(relay.url, sent, 0).call("GET", "")).status, 404)
   assert.equal((await firm.call("GET", `/forms/${sent.formId}/answer`)).status, 404)
   await new Person(relay.url, kept, 0).call("GET", "")
-  assert.equal((await firm.call("GET", "/events?after=2")).body.next, 3, "the numbers of the events never start again")
+  assert.equal((await firm.call("GET", "/events?after=3")).body.next, 4, "the numbers of the events never start again")
+})
+
+test("only a lost answer gives the event expired, for 90 days, and the log counts it apart", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  const relay = await testRelay(t)
+  const firm = relay.firm()
+  const [quiet, confirmed, lost] = [await firm.send(), await firm.send(), await firm.send()]
+  for (const sent of [confirmed, lost]) await new Person(relay.url, sent, 0).answer({ q1: "a" })
+  const { body } = await firm.call("GET", `/forms/${confirmed.formId}/answer`)
+  await firm.call("POST", `/forms/${confirmed.formId}/confirm`, { digest: await digest(fromBase64url(body.answer)) })
+  relay.clock.now += 37 * DAY
+  t.mock.timers.tick(60_000)
+  assert.ok(!holds(wholeStore(relay.data), quiet.form), "the relay deletes by itself while it runs")
+  const events = (await firm.call("GET", "/events?after=2")).body.events
+  const at = new Date(relay.clock.now).toISOString()
+  assert.deepEqual(events, [{ seq: 3, type: "expired", formId: lost.formId, linkId: lost.links[0]!.id, at }])
+  const lines = relay.logs.map((line) => JSON.parse(line))
+  assert.deepEqual(
+    lines.filter((line) => line.event === "answers_lost").map((line) => line.count),
+    [1],
+  )
+  assert.equal(lines.filter((line) => line.event === "swept").length, 1)
+  relay.clock.now += 90 * DAY - 1
+  relay.store.sweep()
+  assert.equal((await firm.events()).length, 1)
+  relay.clock.now += 1
+  relay.store.sweep()
+  assert.deepEqual(await firm.events(), [])
+  assert.ok(!wholeStore(relay.data).includes(lost.formId))
+})
+
+test("a clock that jumps ahead deletes nothing in that sweep", async (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] })
+  const relay = await testRelay(t)
+  const sent = await relay.firm().send()
+  await new Person(relay.url, sent, 0).upload("x")
+  relay.clock.now += 400 * DAY
+  relay.clock.jumped += 400 * DAY
+  t.mock.timers.tick(60_000)
+  assert.ok(holds(wholeStore(relay.data), sent.form))
+  assert.match(relay.logs.at(-1)!, /"event":"clock_jumped"/)
+  relay.clock.now -= 400 * DAY
+  relay.clock.jumped -= 400 * DAY
+  t.mock.timers.tick(60_000)
+  assert.ok(holds(wholeStore(relay.data), sent.form), "the clock is right again before the next sweep")
+  assert.equal((await new Person(relay.url, sent, 0).call("GET", "")).body.state, "open")
+})
+
+test("a start long after the last sweep waits for one more sweep before it deletes", async (t) => {
+  const relay = await testRelay(t)
+  const sent = await relay.firm().send()
+  relay.store.sweep()
+  relay.store.close()
+  const now = relay.clock.now + 400 * DAY
+  let passed = 0
+  const again = new Store({ data: relay.data, limits: DEFAULT_LIMITS, now: () => now + passed, monotonic: () => passed })
+  t.after(() => again.close())
+  assert.equal(again.sweep().clockJumped, true)
+  assert.ok(holds(wholeStore(relay.data), sent.form))
+  passed = 60_000
+  assert.equal(again.sweep().clockJumped, false)
+  assert.ok(!holds(wholeStore(relay.data), sent.form))
+})
+
+test("a confirmation that the database could not store deletes no file", async (t) => {
+  const relay = await testRelay(t)
+  const firm = relay.firm()
+  const sent = await firm.send()
+  const anna = new Person(relay.url, sent, 0)
+  const { entry } = await anna.upload("x")
+  await anna.answer({}, [entry])
+  const { body } = await firm.call("GET", `/forms/${sent.formId}/answer`)
+  const confirm = async () => firm.call("POST", `/forms/${sent.formId}/confirm`, { digest: await digest(fromBase64url(body.answer)) })
+  // Another program that reads the database holds back the commit.
+  const reader = new DatabaseSync(join(relay.data, "relay.db"))
+  reader.exec("BEGIN")
+  reader.prepare("SELECT * FROM forms").all()
+  assert.equal((await confirm()).status, 500)
+  reader.close()
+  assert.equal((await firm.file(sent.formId, entry.id)).status, 200)
+  assert.equal((await confirm()).status, 200)
+})
+
+test("a full disk has its own word in the log and its own answer", async (t) => {
+  const relay = await testRelay(t)
+  const full = [Object.assign(new Error("x"), { code: "ENOSPC" }), Object.assign(new Error("x"), { code: "ERR_SQLITE_ERROR", errcode: 13 })]
+  for (const error of full) {
+    relay.store.check = () => {
+      throw error
+    }
+    const reply = await fetch(`${relay.url}/healthz`)
+    assert.deepEqual([reply.status, await reply.json()], [503, { error: "relay_full" }])
+    assert.match(relay.logs.at(-1)!, /"event":"fault","route":"GET \/healthz","reason":"disk_full"/)
+  }
 })
 
 test("an upload that no answer took is deleted: with the answer, and after a day", async (t) => {
