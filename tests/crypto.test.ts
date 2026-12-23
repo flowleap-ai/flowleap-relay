@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { readFileSync } from "node:fs"
 import { test } from "node:test"
 import { fromBase64url, toBase64url } from "../src/crypto/bytes.ts"
-import { derive, label, openBox, pack, sealBox } from "../src/crypto/box.ts"
+import { derive, label, openBox, pack, sealBox, unpack } from "../src/crypto/box.ts"
 import { open, seal } from "../src/crypto/hpke.ts"
 import {
   digest,
@@ -144,6 +144,29 @@ test("only the firm opens an answer, and only with the secret of its link and fo
   for (const at of [0, 10, 70, sealed.length - 1])
     await assert.rejects(openAnswer({ ...input, sealed: changed(sealed, at) }), `answer byte ${at}`)
   await assert.rejects(openAnswer({ ...input, sealed: new Uint8Array(20) }), "too short")
+})
+
+test("the relay with a broken P-256 key still cannot open an answer: it does not have the secret of the link", async () => {
+  // A quantum computer could compute the private key of the firm. This attacker has it, and all that the relay ever sees of the link.
+  const { formId, keys, first } = await sealedForm()
+  const answer = { values: { q1: "narrower" }, files: [] }
+  const sealed = await sealAnswer({ formId, secret: first.secret, firmPublicKey: keys.publicKey, answer })
+  const curve = { name: "ECDH", namedCurve: "P-256" }
+  const place = label("answer", formId, first.id)
+  const attack = async (psk: Uint8Array<ArrayBuffer>) =>
+    open({
+      recipient: {
+        publicKey: fromBase64url(keys.publicKey),
+        privateKey: await crypto.subtle.importKey("pkcs8", fromBase64url(keys.privateKey), curve, false, ["deriveBits"]),
+      },
+      ...{ info: place, aad: place, pskId: label("link", first.id), psk },
+      ...{ enc: sealed.slice(1, 66), ciphertext: sealed.slice(66) },
+    })
+  const token = fromBase64url(await linkToken(formId, first.secret))
+  const known = [new Uint8Array(32), token, fromBase64url(first.id), await derive(token, "answer", formId)]
+  for (const [at, psk] of known.entries()) await assert.rejects(attack(psk), `value ${at} that the relay knows`)
+  // Calibration: the same attack with the one value that the relay does not have.
+  assert.deepEqual(unpack(await attack(await derive(fromBase64url(first.secret), "answer", formId))), answer)
 })
 
 for (const size of [0, 1, 65_535, 65_536, 65_537, 200_000])
