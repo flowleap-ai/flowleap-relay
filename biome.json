@@ -1,7 +1,7 @@
 {
   "$schema": "./node_modules/@biomejs/biome/configuration_schema.json",
   "vcs": { "enabled": true, "clientKind": "git", "useIgnoreFile": true },
-  "files": { "includes": ["**", "!package-lock.json", "!**/*.md", "!tests/hpke-vector.json"] },
+  "files": { "includes": ["**", "!package-lock.json", "!**/*.md", "!tests/hpke-vector.json", "!dist"] },
   "formatter": { "enabled": true, "indentStyle": "space", "indentWidth": 2, "lineWidth": 140 },
   "javascript": { "formatter": { "semicolons": "asNeeded", "quoteStyle": "double" } },
   "linter": { "enabled": false },

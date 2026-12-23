@@ -11,6 +11,10 @@
     "./crypto": {
       "types": "./dist/crypto/index.d.ts",
       "default": "./dist/crypto/index.js"
+    },
+    "./relay": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     }
   },
   "files": [
@@ -19,11 +23,12 @@
   "scripts": {
     "start": "node src/main.ts",
     "credential": "node src/cli.ts",
-    "prepare": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "format": "biome format --write",
     "types": "tsc -p tsconfig.json && tsc -p tsconfig.browser.json",
     "test": "node scripts/test.ts",
-    "check": "biome format && npm run types && npm test",
+    "check": "biome format && npm run types && npm run dist && npm test",
+    "dist": "npm run build && test -z \"$(git status --porcelain dist)\"",
     "measure": "node scripts/measure.ts"
   },
   "devDependencies": {
