@@ -114,13 +114,16 @@ Node 22.18 or later. `npm ci`, then `npx playwright install chromium webkit fire
 
 | Command | What it does |
 |---|---|
-| `npm run check` | The format, the types, the tests and the coverage |
+| `npm run check` | The format, the types, `dist/`, the tests and the coverage |
+| `npm run build` | Writes `dist/` again. Commit it with each change of `src/` |
 | `npm run format` | Formats the files |
 | `npm run measure` | Measures the memory and the times of the relay on this machine |
 | `npm run measure:page` | Measures the time until a form can be read, and the memory of the browser |
 | `npm run pictures <folder>` | Makes a picture of each state of the page |
 | `npm run compare <address>` | Compares the page of a relay with this source |
 | `RELAY_DATA=./data npm start` | Starts a relay on 127.0.0.1:8787 |
+
+`dist/` is in Git, so another program can take this repository as a pinned dependency and run no install script. It has three entries: `@flowleap/relay/crypto`, `@flowleap/relay/form`, and `@flowleap/relay/relay`, which starts a relay in a test. That relay serves the page from the `src/` of the package. The image of the relay uses `src/`, not `dist/`.
 
 Measured on an Apple laptop with Node 26: 32 uploads of 25 MB at the same time add about 70 MB of memory. With 10,000 stored forms, a post takes about 19 ms and a poll about 2 ms. With 200 forms it is 15 ms and 2 ms.
 

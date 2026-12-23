@@ -15,19 +15,27 @@
     "./form": {
       "types": "./dist/form/index.d.ts",
       "default": "./dist/form/index.js"
+    },
+    "./relay": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
     }
   },
   "files": [
-    "dist"
+    "dist",
+    "src/crypto",
+    "src/form",
+    "src/page"
   ],
   "scripts": {
     "start": "node src/main.ts",
     "credential": "node src/cli.ts",
-    "prepare": "tsc -p tsconfig.build.json",
+    "build": "rm -rf dist && tsc -p tsconfig.build.json",
     "format": "biome format --write",
     "types": "tsc -p tsconfig.json && tsc -p tsconfig.browser.json",
     "test": "node scripts/test.ts",
-    "check": "biome format && npm run types && npm test",
+    "check": "biome format && npm run types && npm run dist && npm test",
+    "dist": "npm run build && test -z \"$(git status --porcelain dist)\"",
     "measure": "node scripts/measure.ts",
     "compare": "node scripts/compare.ts",
     "measure:page": "node scripts/measurePage.ts",

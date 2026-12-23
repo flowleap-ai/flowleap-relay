@@ -1,6 +1,7 @@
 {
-  "extends": "./tsconfig.browser.json",
+  "extends": "./tsconfig.json",
   "compilerOptions": {
+    "lib": ["es2024", "dom", "dom.asynciterable", "esnext.array"],
     "noEmit": false,
     "rootDir": "src",
     "outDir": "dist",
@@ -8,5 +9,6 @@
     "allowImportingTsExtensions": false,
     "rewriteRelativeImportExtensions": true
   },
-  "include": ["src/crypto", "src/form"]
+  "include": ["src"],
+  "exclude": ["src/page"]
 }
