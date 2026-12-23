@@ -8,7 +8,10 @@ export type LinkView =
   | { state: "answered"; by: "other"; answeredAt: string; linkId: Id; key: string; notice: string }
   | { state: "closed"; endsAt: string }
 
-/** The relay said no. The same call gets the same answer again. */
+/** The codes that the page acts on, with their status. A page of a proxy, or a code with another status, is not a word of the relay. */
+const CODES: Record<string, number> = { not_found: 404, answered: 409, file_missing: 409, closed: 410, quota: 413, too_large: 413 }
+
+/** The relay said no, or something before it. The same call gets the same answer again. */
 export class Refused extends Error {
   code: string
   constructor(code: string) {
@@ -30,7 +33,11 @@ export class Later extends Error {
 const SILENT = 30_000
 /** The phone can hold the last part of an upload for longer, after it counted that part as sent. */
 const SILENT_UPLOAD = 90_000
+/** The time for a body besides SILENT: 32 kbit/s is 4 bytes in a millisecond, and half of that is still no lost connection. */
+const SLOWEST = 2
 const LONGEST_PAUSE = 15
+/** The longest time that a relay can ask for. A browser takes a very large number for no time at all. */
+const LONGEST_ASKED = 300
 
 /** Calls `stop` when nobody calls `heard` for some time. */
 function watchSilence(most: number, stop: () => void) {
@@ -47,12 +54,12 @@ function watchSilence(most: number, stop: () => void) {
 /** What a reply that is no success means. */
 function failureOf(status: number, retryAfter: string | null, body: string): Error {
   if (status === 408 || status === 429 || status >= 500) return new Later(Number(retryAfter) || 0)
-  // A proxy before the relay can answer with a page of its own.
-  let code = status === 413 ? "too_large" : "unknown"
   try {
-    code = String(JSON.parse(body).error)
+    const code = String(JSON.parse(body).error)
+    if (CODES[code] === status) return new Refused(code)
   } catch {}
-  return new Refused(code)
+  // A proxy before the relay can answer with a page of its own.
+  return new Refused(status === 413 ? "too_large" : "unknown")
 }
 
 export type Calls = ReturnType<typeof callsOf>
@@ -62,7 +69,8 @@ export function callsOf(token: string) {
 
   async function call(method: string, path: string, body?: string): Promise<Uint8Array<ArrayBuffer>> {
     const stop = new AbortController()
-    const silence = watchSilence(SILENT, () => stop.abort())
+    // `fetch` does not say how much it sent, so a body gets time by its size. An answer has at most about 1 MB.
+    const silence = watchSilence(SILENT + (body?.length ?? 0) / SLOWEST, () => stop.abort())
     try {
       const request: RequestInit = { method, headers: { authorization }, credentials: "omit", redirect: "error", signal: stop.signal }
       const response = await fetch(`/v1/link${path}`, body === undefined ? request : { ...request, body })
@@ -82,20 +90,25 @@ export function callsOf(token: string) {
     }
   }
 
-  async function json(method: string, path: string, body?: string) {
+  async function view(method: string, path: string, body?: string): Promise<LinkView> {
     const bytes = await call(method, path, body)
     try {
-      return JSON.parse(new TextDecoder().decode(bytes))
-    } catch {
-      // The page of a hotel network, for example: it answers in place of the relay until the person signs in.
-      throw new Later()
-    }
+      const view = JSON.parse(new TextDecoder().decode(bytes))
+      if (["open", "answered", "closed"].includes(view.state)) return view
+    } catch {}
+    // The page of a hotel network, for example: it answers in place of the relay until the person signs in.
+    throw new Later()
   }
 
   return {
-    view: (): Promise<LinkView> => json("GET", ""),
+    view: () => view("GET", ""),
     form: () => call("GET", "/form"),
-    answer: (body: string): Promise<{ answeredAt: string }> => json("POST", "/answer", body),
+    /** Gives the time of the answer, only when the relay says that it has these bytes. */
+    async answer(body: string): Promise<string> {
+      const now = await view("POST", "/answer", body)
+      if (now.state !== "answered" || now.by !== "you") throw new Later()
+      return now.answeredAt
+    },
     /** An upload that stays is deleted by the relay after a day, so a failure needs nothing. */
     removeFile: (id: Id): void => void call("DELETE", `/files/${id}`).catch(() => {}),
 
@@ -107,7 +120,8 @@ export function callsOf(token: string) {
         const silence = watchSilence(SILENT_UPLOAD, abort)
         request.upload.addEventListener("progress", (event) => {
           silence.heard()
-          progress(event.loaded)
+          // One run in WebKit had a NaN here.
+          if (event.loaded) progress(event.loaded)
         })
         request.addEventListener("loadend", () => {
           silence.end()
@@ -126,7 +140,7 @@ export function callsOf(token: string) {
 }
 
 /** Ends after this time, or at once when the device has a connection again, or when `signal` stops. */
-function pause(seconds: number, signal: AbortSignal | undefined): Promise<void> {
+export function pause(seconds: number, signal?: AbortSignal): Promise<void> {
   return new Promise((done) => {
     const end = () => {
       clearTimeout(timer)
@@ -149,7 +163,8 @@ export async function untilAnswered<T>(run: () => Promise<T>, waiting: (lost: bo
       signal?.throwIfAborted()
       if (!(error instanceof Later)) throw error
       waiting(true)
-      await pause(error.seconds || Math.min(2 ** tries, LONGEST_PAUSE), signal)
+      const asked = Math.min(Math.max(error.seconds, 0), LONGEST_ASKED)
+      await pause(Math.max(asked, Math.min(2 ** tries, LONGEST_PAUSE)), signal)
       signal?.throwIfAborted()
       waiting(false)
     }

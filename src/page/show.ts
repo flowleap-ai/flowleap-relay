@@ -1,6 +1,6 @@
 // What the page shows: the paper of the firm, the open form, and one short message for each other state.
 import { fromBase64url } from "../crypto/index.ts"
-import type { Block, FormContent, Letterhead, Span } from "../form/index.ts"
+import { type Block, fitsLogo, type FormContent, type Letterhead, type Span } from "../form/index.ts"
 import { button, el, said } from "./dom.ts"
 import { words } from "./words.ts"
 
@@ -17,15 +17,29 @@ export function showMessage(input: {
   title: string
   lines: string[]
   again?: (() => void) | undefined
+  below?: HTMLElement | null | undefined
 }): void {
-  const { letterhead, title, lines, again } = input
+  const { letterhead, title, lines, again, below = null } = input
   const head = said("h1", "", title)
   head.tabIndex = -1
   show(
     letterhead ? letterheadOf(letterhead) : null,
     el("div", { class: "message" }, head, ...lines.map((line) => said("p", "", line)), again ? button("again", words.again, again) : null),
+    below,
   )
   head.focus()
+}
+
+/** The answers that did not go out, as text. The person can read and copy them, and change nothing. */
+export function keptOf(answers: { label: string; text: string }[]): HTMLElement | null {
+  if (!answers.length) return null
+  return el(
+    "section",
+    { class: "kept" },
+    el("h2", {}, words.kept),
+    el("p", { class: "small" }, words.copy),
+    ...answers.flatMap(({ label, text }) => [said("h3", "", label), said("p", "", text)]),
+  )
 }
 
 export function letterheadOf({ name, address, font, logo }: Letterhead): HTMLElement {
@@ -54,8 +68,13 @@ export function letterheadOf({ name, address, font, logo }: Letterhead): HTMLEle
 /** The name of the firm stands beside the logo, so the logo says nothing more to a screen reader. */
 function logoOf({ type, data }: NonNullable<Letterhead["logo"]>): HTMLElement {
   const address = URL.createObjectURL(new Blob([fromBase64url(data)], { type }))
-  const picture = el("img", { class: "logo", alt: "", src: address })
-  picture.addEventListener("load", () => URL.revokeObjectURL(address))
+  // The check of the bytes can be wrong about a strange file. So nothing is drawn before the browser says how large the picture is.
+  const picture = el("img", { class: "logo", alt: "", hidden: true, src: address })
+  picture.addEventListener("load", () => {
+    URL.revokeObjectURL(address)
+    if (fitsLogo(picture.naturalWidth, picture.naturalHeight)) picture.hidden = false
+    else picture.remove()
+  })
   // A head that is right does not make a whole picture.
   picture.addEventListener("error", () => picture.remove())
   return picture

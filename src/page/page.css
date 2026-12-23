@@ -443,6 +443,25 @@ progress {
 .message .again {
   margin-top: 20px;
 }
+.kept {
+  max-width: 560px;
+  margin-top: 32px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line);
+}
+.kept h2 {
+  margin: 0;
+}
+.kept h3 {
+  margin: 24px 0 4px;
+}
+.kept .small {
+  margin-top: 4px;
+}
+.kept h3 + p {
+  color: var(--soft);
+  white-space: pre-wrap;
+}
 body > noscript .message,
 p.message {
   margin: 0 auto;

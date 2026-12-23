@@ -4,7 +4,8 @@ import { spawnSync } from "node:child_process"
 
 const flags = [
   "--test",
-  "--test-timeout=60000",
+  // It also counts for all tests of one browser together, which take about a minute.
+  "--test-timeout=240000",
   "--experimental-test-coverage",
   "--test-coverage-include=src/**",
   "--test-coverage-exclude=src/page/**",

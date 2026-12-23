@@ -2,17 +2,20 @@
 // answers are only in the memory of this page. PROTOCOL.md, "The rules for the page", says what it must do.
 import { digest, fromBase64url, linkToken, type Notice, openForm, openNotice, type OpenedForm, readLinkAddress } from "../crypto/index.ts"
 import { type FormContent, questionsIn } from "../form/index.ts"
-import { type Calls, callsOf, type LinkView, Refused, untilAnswered } from "./calls.ts"
+import { type Calls, callsOf, type LinkView, pause, Refused, untilAnswered } from "./calls.ts"
 import { button, el } from "./dom.ts"
 import { type Field, fieldOf } from "./questions.ts"
 import { type Draft, type Progress, senderOf, Unreadable } from "./send.ts"
-import { blockOf, letterheadOf, show, showMessage, titleOf } from "./show.ts"
+import { blockOf, keptOf, letterheadOf, show, showMessage, titleOf } from "./show.ts"
 import { browserLanguage, dateAndTime, lastDay, speak, words } from "./words.ts"
 
 type Link = { formId: string; secret: string; linkId: string; calls: Calls }
 
-/** The letterhead and the person of the firm are known only after the form was open in this page. */
-type Known = { content?: FormContent; unsent?: boolean }
+/** Answers that the relay did not take. The person must hear it in each state that follows, and must not lose them. */
+type Unsent = { content: FormContent; kept: HTMLElement | null /** Show the form again, as it was. */; back: () => void }
+
+/** A relay can say "open" and then refuse the form, once for each change. More often is a fault of the relay. */
+const LOOKS = 3
 
 const warn = (event: BeforeUnloadEvent) => {
   event.preventDefault()
@@ -35,43 +38,50 @@ async function start(): Promise<void> {
 }
 
 /** Ask the relay for the state of the link and show it. */
-async function look(link: Link, known: Known = {}): Promise<void> {
-  try {
-    await showState(link, await loaded(() => link.calls.view(), known), known)
-  } catch (error) {
-    // The relay refuses a call when the state changed after `view`.
-    if (error instanceof Refused && (error.code === "answered" || error.code === "closed")) return look(link, known)
-    warnBeforeLeaving(false)
-    const letterhead = known.content?.letterhead
-    if (error instanceof Refused) showMessage({ letterhead, title: words.unknownTitle, lines: [words.unknown] })
-    else showMessage({ letterhead, title: words.brokenTitle, lines: [words.broken] })
-  }
+async function look(link: Link, unsent?: Unsent): Promise<void> {
+  for (let looks = 1; ; looks++)
+    try {
+      return await showState(link, await loaded(() => link.calls.view(), unsent), unsent)
+    } catch (error) {
+      if (!(error instanceof Refused)) return say(unsent, words.brokenTitle, [words.broken])
+      if (error.code === "not_found") return say(unsent, words.unknownTitle, [words.unknown])
+      if (unsent) return unsent.back()
+      // The relay refuses the form when the state changed after `view`.
+      if ((error.code !== "answered" && error.code !== "closed") || looks === LOOKS)
+        return say(undefined, words.refusedTitle, [words.refused], () => void look(link))
+      await pause(looks)
+    }
+}
+
+/** One message in place of the form. Answers that did not go out stay below it, and the browser warns before they are lost. */
+function say(unsent: Unsent | undefined, title: string, lines: string[], again?: () => void): void {
+  const said = unsent ? [words.notSent, ...lines] : lines
+  showMessage({ letterhead: unsent?.content.letterhead, title, lines: said, again, below: unsent?.kept })
+  warnBeforeLeaving(Boolean(unsent?.kept))
 }
 
 /** Load until the relay answers, and say so when there is no connection. */
-function loaded<T>(run: () => Promise<T>, known: Known = {}): Promise<T> {
+function loaded<T>(run: () => Promise<T>, unsent?: Unsent): Promise<T> {
   let shown = false
   return untilAnswered(run, () => {
     if (shown) return
     shown = true
     // The wait for the next try ends early when the device is online again, and also with this button.
-    const again = () => void dispatchEvent(new Event("online"))
-    showMessage({ letterhead: known.content?.letterhead, title: words.offlineTitle, lines: [words.offline], again })
+    say(unsent, words.offlineTitle, [words.offline], () => void dispatchEvent(new Event("online")))
   })
 }
 
-async function showState(link: Link, view: LinkView, known: Known): Promise<void> {
-  if (view.state === "open") return showOpen(link, view, await openedForm(link, view.key))
-  const letterhead = known.content?.letterhead
-  const unsent = known.unsent ? [words.notSent] : []
-  if (view.state === "closed") showMessage({ letterhead, title: words.closedTitle, lines: [...unsent, words.closed] })
-  else if (view.by === "you") showSent(view.answeredAt, known)
-  else {
+async function showState(link: Link, view: LinkView, unsent: Unsent | undefined): Promise<void> {
+  if (view.state === "open") return unsent ? unsent.back() : showOpen(link, view, await openedForm(link, view.key))
+  if (view.state === "closed") return say(unsent, words.closedTitle, [words.closed])
+  const at = dateAndTime(view.answeredAt)
+  if (view.by === "other") {
     const { answeredBy, writeTo } = await noticeOf(link, view)
-    const lines = [words.otherOn(answeredBy, dateAndTime(view.answeredAt)), ...unsent, ...(writeTo ? [words.writeTo(writeTo)] : [])]
-    showMessage({ letterhead, title: words.otherTitle, lines })
+    return say(unsent, words.otherTitle, [words.otherOn(answeredBy, at), ...(writeTo ? [words.writeTo(writeTo)] : [])])
   }
-  warnBeforeLeaving(false)
+  // This link sent an answer, but not from this page as it is now: another tab, a page before a reload, or another person with the link.
+  const from = unsent?.content.from
+  say(unsent, words.otherTitle, [words.sameLinkOn(at), ...(unsent ? (from ? [words.writeTo(from)] : []) : [words.notAgain, words.notYou])])
 }
 
 const openedForm = async ({ formId, secret, calls }: Link, key: string): Promise<OpenedForm> =>
@@ -79,9 +89,6 @@ const openedForm = async ({ formId, secret, calls }: Link, key: string): Promise
 
 const noticeOf = ({ formId, secret }: Link, view: LinkView & { by: "other" }): Promise<Notice> =>
   openNotice({ formId, secret, key: fromBase64url(view.key), answeredLinkId: view.linkId, notice: fromBase64url(view.notice) })
-
-const showSent = (answeredAt: string, { content }: Known) =>
-  showMessage({ letterhead: content?.letterhead, title: words.sentTitle, lines: [words.sentOn(dateAndTime(answeredAt)), words.notAgain] })
 
 function showOpen(link: Link, view: LinkView & { state: "open" }, { firmPublicKey, endsAt, content }: OpenedForm): void {
   speak(content.language)
@@ -111,7 +118,8 @@ function showOpen(link: Link, view: LinkView & { state: "open" }, { firmPublicKe
   const send = button("send", words.send, () => void sendAnswers())
   const atRest = [problems, send, count, el("p", { class: "small" }, `${words.stays} ${words.onlyFirm(letterhead.name)}`)]
   const end = el("div", { class: "end" }, ...atRest)
-  show(letterheadOf(letterhead), ...titleOf(content, lastDay(endsAt)), form, end)
+  const page = [letterheadOf(letterhead), ...titleOf(content, lastDay(endsAt)), form, end]
+  show(...page)
   changed()
 
   function isGiven(field: Field): boolean {
@@ -142,29 +150,60 @@ function showOpen(link: Link, view: LinkView & { state: "open" }, { firmPublicKe
       return wrong[0]!.focus()
     }
     const cancel = new AbortController()
+    const cancelled = new Promise<never>((_, fail) => cancel.signal.addEventListener("abort", fail))
     const state = sendingState(() => cancel.abort())
     form.disabled = true
     end.replaceChildren(state.node)
     state.node.focus()
     warnBeforeLeaving(true)
     try {
+      const chosen = fields.map((field) => field.files().length)
+      state.report({ stage: "read" })
+      await Promise.race([Promise.all(fields.map((field) => field.read())), cancelled])
+      const unread = fields.filter((field, at) => field.files().length < chosen[at]!)
+      if (unread.length) {
+        unlock(words.problems(unread.length))
+        return unread[0]!.focus()
+      }
       const answeredAt = await sender.send(draftOf(), cancel.signal, state.report, state.waiting)
       warnBeforeLeaving(false)
-      showSent(answeredAt, { content })
+      // The only word of success: the relay took these bytes.
+      const lines = [words.sentOn(dateAndTime(answeredAt)), words.notAgain]
+      showMessage({ letterhead, title: words.sentTitle, lines })
     } catch (error) {
-      if (error instanceof Refused && ["answered", "closed", "not_found"].includes(error.code)) return look(link, { content, unsent: true })
-      form.disabled = false
-      end.replaceChildren(...atRest)
-      if (!cancel.signal.aborted) problems.textContent = messageOf(error)
+      if (error instanceof Refused && ["answered", "closed", "not_found"].includes(error.code)) {
+        const answers = fields.filter(isGiven).map((field) => ({ label: field.question.label, text: field.inWords() }))
+        return look(link, { content, kept: keptOf(answers), back })
+      }
+      unlock(cancel.signal.aborted ? "" : messageOf(error))
       send.focus()
     }
   }
 
+  function unlock(problem: string): void {
+    form.disabled = false
+    end.replaceChildren(...atRest)
+    problems.textContent = problem
+  }
+
+  function back(): void {
+    show(...page)
+    unlock(words.failed)
+    send.focus()
+  }
+
   function messageOf(error: unknown): string {
     if (error instanceof Unreadable) return words.unreadable(error.file.name)
-    if (error instanceof Refused && (error.code === "quota" || error.code === "too_large")) return words.tooMuch
+    // The page keeps to the limits of a usual relay. This one has smaller limits, no room at the moment, or a proxy with a limit.
+    if (error instanceof Refused && error.code === "too_large") return words.tooLargeHere
+    if (error instanceof Refused && ["quota", "file_missing"].includes(error.code)) return words.noRoom
     return words.failed
   }
+}
+
+function textOf(progress: Progress): string {
+  if (progress.stage === "file") return words.sendingFile(progress.at, progress.all, progress.name)
+  return progress.stage === "read" ? words.reading : words.sendingAnswer
 }
 
 /** The part that stands in place of the button while the answers go out. */
@@ -179,7 +218,7 @@ function sendingState(cancelled: () => void) {
     node,
     waiting: (lost: boolean) => wait.replaceChildren(lost ? words.waiting : ""),
     report(progress: Progress) {
-      const text = progress.stage === "file" ? words.sendingFile(progress.at, progress.all, progress.name) : words.sendingAnswer
+      const text = textOf(progress)
       // A screen reader says each change of the text, so the text changes only with the file.
       if (text !== said) stage.textContent = said = text
       if (progress.stage === "file") bar.value = progress.share

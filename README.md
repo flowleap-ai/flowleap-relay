@@ -98,13 +98,15 @@ There is no build. The relay sends the files of `src/page`, `src/form` and `src/
 node scripts/compare.ts https://relay.example.com
 ```
 
-It needs Node and no package. It names each file as `same` or `DIFFERS`, also the rules for the browser (the headers), and ends with 1 when something differs. Node 22.18, 24 and 26 give the same bytes.
+It needs Node and no package. It names each file as `same` or `DIFFERS` with the reason, and ends with 1 when something differs. For each file it compares the status, the bytes, the content type and the headers with the rules for the browser. It follows no redirect. A header that the relay does not send is a difference too, for example `refresh`, `link` or `set-cookie`. Only the usual headers of HTTP and of a proxy are allowed; the list is in the program. Node 22.18, 24 and 26 give the same bytes.
 
 This shows what the relay sent to you at that moment. A relay that attacks can send another page to another person. To check one visit, compare the files in the developer tools of that browser.
 
 ## The limit of the encryption
 
 The relay cannot read what it stores. But the relay also serves the page that opens the form in the browser. A person who controls the relay can serve a changed page, and that page can read the secret of the link and the answer. The open source, a relay of your own and the strict rules of the page make this harder and easier to find. They do not make it impossible.
+
+A changed page is not the only way. A relay that answers with a redirect gets the secret too: the browser keeps the part of the link after `#` and gives it to the page at the other address. No rule of the page can stop this, because the page never starts. `scripts/compare.ts` finds a redirect that the relay sends to everybody.
 
 A person who gets the link can open the form and can answer it, so an answer proves only that someone had the link. The link is as secret as the e-mail that carries it.
 
@@ -129,7 +131,7 @@ Measured on an Apple laptop with Node 26: 32 uploads of 25 MB at the same time a
 
 **The coverage.** Each line and branch of the server, the crypto and the form must run in the tests in Node. The page runs in Chromium, WebKit and Firefox. In Chromium the tests count which code of `src/page` ran, and they fail when a line has code that never ran.
 
-**The page, measured** in Chromium with the size of a phone and a processor that is 4 times slower. The page has 17 files, 31 kB with gzip.
+**The page, measured** in Chromium with the size of a phone and a processor that is 4 times slower. The page has 17 files, 34 kB with gzip.
 
 | Network | A form with a small logo can be read after | With a logo of 100 kB |
 |---|---|---|

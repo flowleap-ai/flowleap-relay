@@ -75,6 +75,10 @@ test("each wrong value is refused, with its place and never its words", () => {
     [{ ...note(""), blocks: {} }, /blocks/],
     [{ ...note(""), letterhead: { ...note("").letterhead, font: "url(x)" } }, /letterhead\.font/],
     [{ ...note(""), letterhead: { ...note("").letterhead, address: null } }, /letterhead\.address/],
+    ...["", " \n", "\u200b", "–"].map((name): [unknown, RegExp] => [
+      { ...note(""), letterhead: { ...note("").letterhead, name } },
+      /letterhead\.name/,
+    ]),
     [withBlocks({ type: "heading", level: 4, words: [] }), /blocks\[0\]\.level/],
     [withBlocks({ type: "list", ordered: "yes", items: [] }), /blocks\[0\]\.ordered/],
     [withBlocks({ type: "paragraph", words: [{ text: "x", bold: 1 }] }), /blocks\[0\]\.words\[0\]\.bold/],
@@ -146,6 +150,15 @@ test("a logo is a PNG or a JPEG by its bytes, and small when it is drawn", () =>
     ["image/jpeg", jpeg(0, 10)],
     ["image/jpeg", jpeg(10, 10).slice(0, 14)],
     ["image/jpeg", new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0, 2, 7, 7, 7, 7, 7, 7, 7, 7, 7, 7])],
+    // Each marker with no length. A browser goes on after it to the real frame, and a reader of lengths jumps over that to a small one.
+    ...[0x00, 0x01, 0xd0, 0xd7, 0xd8, 0xd9].map((marker): [string, Uint8Array] => [
+      "image/jpeg",
+      new Uint8Array([0xff, 0xd8, 0xff, marker, 0, 21, ...jpeg(9000, 5000).slice(14), ...Array(8).fill(0), ...jpeg(10, 10).slice(14)]),
+    ]),
+    // The picture itself starts before any frame.
+    ["image/jpeg", new Uint8Array([0xff, 0xd8, 0xff, 0xda, 0, 2, ...jpeg(10, 10).slice(14)])],
+    // A first chunk that is not the head.
+    ["image/png", pngHead(10, 10).with(12, 0x74)],
     ["image/png", new Uint8Array(512 * 1024 + 1)],
   ]
   for (const [type, bytes] of cases) refused(withLogo(type, bytes), /letterhead\.logo/)

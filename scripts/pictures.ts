@@ -111,7 +111,7 @@ await picture("other-1440", wide(1440), usual(), async (page, sent) => {
 await picture("ended-phone-de", { ...PHONE, locale: "de" }, usual("de"), async (page) => {
   relay.clock.now += 40 * DAY
   await page.reload()
-  await page.getByText("gilt nicht mehr").waitFor()
+  await page.getByText("nicht mehr gültig").waitFor()
 })
 
 await browser.close()

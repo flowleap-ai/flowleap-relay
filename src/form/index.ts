@@ -3,6 +3,8 @@
 import { fromBase64url } from "../crypto/bytes.ts"
 import { isLogo, type LogoType } from "./logo.ts"
 
+export { fitsLogo } from "./logo.ts"
+
 /** A change of the schema gets a new number. A page refuses a number that it does not know. */
 export const CONTENT_VERSION = 1
 
@@ -170,8 +172,11 @@ function readLogo(value: unknown): Letterhead["logo"] {
 
 function readLetterhead(value: unknown): Letterhead {
   const { name, address, font, logo } = object(value, "letterhead ")
+  const firm = text(name, "letterhead.name")
+  // The page says who has the key. With an empty name it would say nothing.
+  if (!/[\p{L}\p{N}]/u.test(firm)) refuse("letterhead.name")
   return {
-    name: text(name, "letterhead.name"),
+    name: firm,
     address: text(address, "letterhead.address"),
     font: oneOf(font, ["sans", "serif"], "letterhead.font"),
     logo: readLogo(logo),

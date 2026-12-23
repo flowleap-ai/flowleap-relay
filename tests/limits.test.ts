@@ -57,11 +57,34 @@ test("the files and the bytes of one link, and one link cannot use the room of a
   const full = { status: 413, body: { error: "quota" } }
   const put = (person: Person, size: number) => person.call("PUT", `/files/${newId()}`, blob(size))
   assert.equal((await put(anna, 1000)).status, 201)
-  assert.deepEqual(await put(anna, 501), full, "bytes of the link")
+  assert.deepEqual(await put(anna, 1501), full, "one file with more than the bytes of the link")
   assert.equal((await put(anna, 500)).status, 201)
-  assert.deepEqual(await put(anna, 1), full, "files of the link")
+  assert.equal(stored(relay), 2)
   assert.deepEqual(await put(tom, 1001), full, "bytes of the form")
   assert.equal((await put(tom, 1000)).status, 201)
+  assert.deepEqual(await put(tom, 1001), full, "the room of the form counts what the drop gives back, and it is not enough")
+  assert.equal(stored(relay), 3, "a refused upload drops nothing")
+})
+
+test("a new upload takes the room of the oldest ones of its link, and an answer that wants one of them hears it", async (t) => {
+  const relay = await testRelay(t, { filesPerLink: 3, bytesPerLink: 3000 })
+  const firm = relay.firm()
+  const sent = await firm.send()
+  const [anna, tom] = [new Person(relay.url, sent, 0), new Person(relay.url, sent, 1)]
+  const other = await tom.upload("of Tom")
+  const files = []
+  for (const name of ["a", "b", "c"]) files.push(await anna.upload("x", name))
+  const [a, b, c] = files.map(({ entry }) => entry)
+  const d = await anna.upload("x", "d")
+  assert.equal(d.reply.status, 201)
+  assert.equal(stored(relay), 4)
+  assert.deepEqual(await anna.answer({}, [a!, d.entry]), { status: 409, body: { error: "file_missing" } })
+  const large = await anna.upload(new Uint8Array(2982), "large")
+  assert.equal(large.reply.status, 201)
+  assert.equal(stored(relay), 2, "three went for the bytes of one")
+  assert.deepEqual(await anna.answer({}, [c!]), { status: 409, body: { error: "file_missing" } })
+  assert.equal((await anna.call("PUT", `/files/${b!.id}`, files[1]!.sealed)).status, 201, "an upload that was dropped can come again")
+  assert.equal((await tom.answer({}, [other.entry])).status, 200)
 })
 
 test("uploads at the same time cannot pass a limit together", async (t) => {
@@ -392,6 +415,8 @@ test("a link has one open answer and one open form: a new one ends the one befor
     form.socket.resume()
     assert.ok((await form.reply).length < LARGE, "the form of the lost connection")
   }
+  // The file of an answer that ended goes a moment later.
+  for (let round = 0; round < 200 && stored(relay) > 2; round++) await wait(5)
   assert.equal(stored(relay), 2, "the two answers that are still open")
   assert.equal((await person.answer({ q1: "a" })).status, 200, "the person can send again at once")
   for (const [answer] of [lost, again]) assert.equal(await answer.reply, "")

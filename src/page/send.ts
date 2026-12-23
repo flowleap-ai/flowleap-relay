@@ -10,6 +10,8 @@ export type Target = { formId: Id; linkId: Id; secret: string; firmPublicKey: st
 export type Draft = { values: Record<string, AnswerValue>; files: Record<string, File[]> }
 
 export type Progress =
+  /** The browser still reads the files that the person chose. */
+  | { stage: "read" }
   | { stage: "file"; at: number; all: number; name: string; share: number }
   /** The answer itself. It cannot be taken back, so there is no way to cancel. */
   | { stage: "answer" }
@@ -24,7 +26,10 @@ export class Unreadable extends Error {
 
 /** The bytes that wait in the memory of the page before the browser takes them as a Blob, which it can put on the disk. */
 const PART_BYTES = 1024 * 1024
-/** The relay can lose an upload, for example after a day. The page then sends the files again, but not without end. */
+/**
+ * The relay can lose an upload: after a day, or when another tab of this link needs its place. The page then sends the files again, but not
+ * without end, because two tabs could take the place from each other.
+ */
 const ROUNDS = 3
 
 type Upload = { entry: FileEntry /** null: the relay has it. */; sealed: Blob | null }
@@ -56,6 +61,9 @@ export function senderOf(target: Target, calls: Calls) {
   const uploads = new Map<File, Upload>()
 
   async function uploadAll(files: File[], signal: AbortSignal, report: (progress: Progress) => void, waiting: (lost: boolean) => void) {
+    // Safari asks the disk for the size at each time, so it can change after the choice.
+    const empty = files.find((file) => !file.size)
+    if (empty) throw new Unreadable(empty)
     const total = files.reduce((sum, file) => sum + file.size, 0)
     let before = 0
     for (const [at, file] of files.entries()) {
@@ -100,7 +108,7 @@ export function senderOf(target: Target, calls: Calls) {
         const sealed = await sealAnswer({ ...target, answer: { values: { ...values, ...Object.fromEntries(ids) }, files: entries } })
         const body = JSON.stringify({ answer: toBase64url(sealed), files: entries.map((entry) => entry.id) })
         try {
-          return (await untilAnswered(() => calls.answer(body), waiting)).answeredAt
+          return await untilAnswered(() => calls.answer(body), waiting)
         } catch (error) {
           if (!(error instanceof Refused) || error.code !== "file_missing" || round === ROUNDS) throw error
           uploads.clear()

@@ -1,4 +1,5 @@
 import { type LogoType } from "./logo.ts";
+export { fitsLogo } from "./logo.ts";
 /** A change of the schema gets a new number. A page refuses a number that it does not know. */
 export declare const CONTENT_VERSION = 1;
 export type Language = "en" | "de" | "fr";

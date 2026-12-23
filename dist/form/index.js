@@ -2,6 +2,7 @@
 // shows it, and `openForm` checks it again, because the page trusts nothing. It has no HTML: only words, and the few forms that they have.
 import { fromBase64url } from "../crypto/bytes.js";
 import { isLogo } from "./logo.js";
+export { fitsLogo } from "./logo.js";
 /** A change of the schema gets a new number. A page refuses a number that it does not know. */
 export const CONTENT_VERSION = 1;
 const NAME_LETTERS = 1000;
@@ -117,8 +118,12 @@ function readLogo(value) {
 }
 function readLetterhead(value) {
     const { name, address, font, logo } = object(value, "letterhead ");
+    const firm = text(name, "letterhead.name");
+    // The page says who has the key. With an empty name it would say nothing.
+    if (!/[\p{L}\p{N}]/u.test(firm))
+        refuse("letterhead.name");
     return {
-        name: text(name, "letterhead.name"),
+        name: firm,
         address: text(address, "letterhead.address"),
         font: oneOf(font, ["sans", "serif"], "letterhead.font"),
         logo: readLogo(logo),

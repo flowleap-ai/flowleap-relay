@@ -2,7 +2,7 @@
 import { sealedFileSize } from "../crypto/index.ts"
 import { type AnswerValue, problemOf, type Question } from "../form/index.ts"
 import { button, el, said } from "./dom.ts"
-import { fileSize, words } from "./words.ts"
+import { day, fileSize, words } from "./words.ts"
 
 /** The limits of a relay for the files of one link. */
 const MOST_FILES = 20
@@ -13,6 +13,10 @@ export type Field = {
   node: HTMLElement
   value: () => AnswerValue
   files: () => File[]
+  /** Ends when the browser read each chosen file. One that it cannot read is then not in `files`, and the field says so. */
+  read: () => Promise<unknown>
+  /** The value in words, for a person who wants to keep it. */
+  inWords: () => string
   /** Show what is wrong with the value. False: nothing. */
   check: () => boolean
   focus: () => void
@@ -55,11 +59,15 @@ export function fieldOf(question: Question, around: Around): Field {
   }
 }
 
+/** The browser must not send the words of a person to a service that checks or completes them, and it must not keep them. */
+const PRIVATE = { spellcheck: "false", translate: "no", autocomplete: "off", writingsuggestions: "false" }
+
 /** The parts that are the same for each kind. `broken` is a problem that the value does not show. */
 function field(
   question: Question,
   parts: { node: HTMLElement; target: HTMLElement; complaint: ReturnType<typeof complaint> },
   value: () => AnswerValue,
+  inWords: () => string,
   broken = () => false,
 ): Field & { again: () => void } {
   let shown = false
@@ -77,6 +85,8 @@ function field(
     node: parts.node,
     value,
     files: () => [],
+    read: () => Promise.resolve(),
+    inWords,
     check,
     focus: () => (parts.target.matches("input, textarea") ? parts.target : parts.target.querySelector("input")!).focus(),
     /** A person who corrects a value sees the complaint go, and no new one comes while they type. */
@@ -88,7 +98,8 @@ function choiceField(question: Question & { kind: "choice" }, around: Around): F
   const name = newName()
   const wrong = complaint(`${name}-wrong`)
   const inputs = question.options.map(() => el("input", { type: question.multiple ? "checkbox" : "radio", name }))
-  const value = () => question.options.filter((_, at) => inputs[at]!.checked).map((option) => option.id)
+  const chosen = () => question.options.filter((_, at) => inputs[at]!.checked)
+  const value = () => chosen().map((option) => option.id)
   const options = question.options.map((option, at) => el("label", { class: "option" }, inputs[at]!, said("span", "", option.label)))
   // A radio button cannot be switched off, so a question that needs no answer has a way back.
   const clear = button("clear", words.clear, () => {
@@ -111,7 +122,11 @@ function choiceField(question: Question & { kind: "choice" }, around: Around): F
     clear,
     wrong.line,
   )
-  const made = field(question, { node, target: node, complaint: wrong }, value)
+  const made = field(question, { node, target: node, complaint: wrong }, value, () =>
+    chosen()
+      .map((option) => option.label)
+      .join("\n"),
+  )
   function changed() {
     clear.hidden = question.multiple || question.required || !value().length
     made.again()
@@ -124,7 +139,7 @@ function choiceField(question: Question & { kind: "choice" }, around: Around): F
 function typedField(question: Question & { kind: "text" | "date" }, around: Around): Field {
   const name = newName()
   const wrong = complaint(`${name}-wrong`)
-  const shared = { id: name, class: "field", "aria-describedby": `${name}-wrong`, "aria-required": String(question.required) }
+  const shared = { ...PRIVATE, id: name, class: "field", "aria-describedby": `${name}-wrong`, "aria-required": String(question.required) }
   const input =
     question.kind === "date"
       ? el("input", { ...shared, type: "date", min: "1900-01-01", max: "2199-12-31" })
@@ -135,6 +150,7 @@ function typedField(question: Question & { kind: "text" | "date" }, around: Arou
     question,
     { node, target: input, complaint: wrong },
     () => input.value || null,
+    () => (question.kind === "date" && input.value ? day(input.value) : input.value),
     () => input.validity.badInput,
   )
   input.addEventListener("input", () => {
@@ -168,9 +184,16 @@ function fileField(question: Question & { kind: "file" }, around: Around): Field
     rows,
     wrong.line,
   )
-  const made = field(question, { node, target: input, complaint: wrong }, () => files.map((_, at) => String(at)))
+  const made = field(
+    question,
+    { node, target: input, complaint: wrong },
+    () => files.map((_, at) => String(at)),
+    () => files.map((file) => file.name).join("\n"),
+  )
+  const reads = new Set<Promise<void>>()
 
   function refusalOf(file: File): string | null {
+    if (!file.size) return words.unreadable(file.name)
     if (file.size > around.fileBytes) return words.tooLarge(file.name, limit)
     const all = around.allFiles()
     if (all.length >= MOST_FILES) return words.tooMany
@@ -178,23 +201,30 @@ function fileField(question: Question & { kind: "file" }, around: Around): Field
     return null
   }
 
-  async function add(chosen: File[]): Promise<void> {
+  function add(chosen: File[]): void {
     const refusals = new Set<string>()
-    for (const file of chosen) {
-      // A folder that is dropped looks like a file, and only the read tells.
-      const first = await file
-        .slice(0, 1)
-        .arrayBuffer()
-        .catch(() => null)
-      const refusal = first?.byteLength ? refusalOf(file) : words.unreadable(file.name)
-      if (refusal) refusals.add(refusal)
-      else {
-        files = [...files, file]
-        rows.append(rowOf(file))
-      }
-    }
+    const refuse = (refusal: string) => wrong.say([...refusals.add(refusal)].join(" "))
     made.again()
-    if (refusals.size) wrong.say([...refusals].join(" "))
+    for (const file of chosen) {
+      const refusal = refusalOf(file)
+      if (refusal) {
+        refuse(refusal)
+        continue
+      }
+      const row = rowOf(file)
+      files = [...files, file]
+      rows.append(row)
+      const read = firstByte(file).then((isRead) => {
+        reads.delete(read)
+        // The person can take the file away before its read ends.
+        if (isRead || !files.includes(file)) return
+        files = files.filter((other) => other !== file)
+        row.remove()
+        refuse(words.unreadable(file.name))
+        around.changed()
+      })
+      reads.add(read)
+    }
     around.changed()
   }
 
@@ -213,7 +243,7 @@ function fileField(question: Question & { kind: "file" }, around: Around): Field
   }
 
   input.addEventListener("change", () => {
-    void add([...input.files!])
+    add([...input.files!])
     // The same file can be chosen again after it was taken away.
     input.value = ""
   })
@@ -221,7 +251,17 @@ function fileField(question: Question & { kind: "file" }, around: Around): Field
     zone.addEventListener(type, (event) => {
       event.preventDefault()
       zone.toggleAttribute("data-over", type === "dragover")
-      if (type === "drop" && !input.matches(":disabled")) void add([...event.dataTransfer!.files])
+      if (type === "drop" && !input.matches(":disabled")) add([...event.dataTransfer!.files])
     })
-  return { ...made, files: () => files }
+  return { ...made, files: () => files, read: () => Promise.all(reads) }
 }
+
+/** A folder that is dropped looks like a file, and a file in a cloud can be out of reach. Only the read tells. */
+const firstByte = (file: File): Promise<boolean> =>
+  file
+    .slice(0, 1)
+    .arrayBuffer()
+    .then(
+      (bytes) => bytes.byteLength > 0,
+      () => false,
+    )
