@@ -141,3 +141,7 @@ Measured on an Apple laptop with Node 26: 32 uploads of 25 MB at the same time a
 The time for TLS and for the name of the host comes on top. A file of 25 MB adds at most about 50 MB to the memory of the script. Nine such files add about the same, because the page seals one file at a time.
 
 The page needs a browser from about spring 2022: Safari 15.4, or a Chrome, Edge or Firefox of that time. An older one says so to the person.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

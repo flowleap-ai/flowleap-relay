@@ -2,6 +2,7 @@
   "name": "@flowleap/relay",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Holds encrypted client forms and encrypted answers between the server of a firm and the browser of a person.",
   "type": "module",
   "engines": {
