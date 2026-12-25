@@ -47,7 +47,7 @@ Each sealed value starts with one byte, the version `1`. Each one has associated
 - Words are a list of `{ text, bold?, italic?, link? }`. A line break in a paragraph is `\n`. A link goes only to `http` or `https`, with no user name in it.
 - A question is `{ id, kind, label, required }`; a `choice` also has `options` (`{ id, label }`) and `multiple`. An id has 1 to 64 letters, digits, `-` or `_`, and starts with a letter or a digit. A form has at most 50 questions, and each id is there once.
 - `values` in the answer has one entry for each question, under its id. A `choice` gives a list of the ids of options, also when only one is allowed. A `text` gives the words, at most 5,000 letters. A `date` gives `YYYY-MM-DD`. A `file` gives a list of ids of `files`. No answer is `null`.
-- `problemOf(question, value)` says what is wrong with a value. The page asks it before it sends. The firm server asks it again, because any program with the link can send an answer. It must also check that each file id is in `files`, and that no entry is without a question.
+- `problemOf(question, value)` says what is wrong with a value. Words that nobody can see (spaces, control characters, a zero width space) are no answer. The page asks it before it sends. The firm server asks it again, because any program with the link can send an answer. It must also check that each file id is in `files`, and that no entry is without a question.
 
 ## The calls
 

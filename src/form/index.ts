@@ -207,9 +207,15 @@ export function checkContent(value: unknown): FormContent {
 
 export type Problem = "required" | "invalid" | "too_long"
 
+/** A space, a control character, or one that no page shows, such as a zero width space, a soft hyphen or an empty letter of Braille. */
+const UNSEEN = /[\s\p{Cc}\p{Cf}\p{Default_Ignorable_Code_Point}\u2800]/gu
+
+/** A person can see something of these words. An invisible character between real words, as in an emoji, is a part of them. */
+const hasWords = (value: string) => value.replace(UNSEEN, "") !== ""
+
 /** What is wrong with a value for this question, or null. The page asks before it sends, and the firm server after it opens an answer. */
 export function problemOf(question: Question, value: unknown): Problem | null {
-  if (value === null || (Array.isArray(value) && !value.length) || (typeof value === "string" && !value.trim()))
+  if (value === null || (Array.isArray(value) && !value.length) || (typeof value === "string" && !hasWords(value)))
     return question.required ? "required" : null
   switch (question.kind) {
     case "text":

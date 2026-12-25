@@ -181,6 +181,18 @@ test("an answer fits its question", () => {
     [REMARK, "x".repeat(5001), "too_long"],
     [REMARK, ["x"], "invalid"],
     [{ ...REMARK, required: true }, "  \n", "required"],
+    // Words that nobody can see are no answer.
+    ...["\u200b", "\u0007", "\u200d", "\u00ad", "\u3164", "\u2800", " \u2060\ufeff"].flatMap((unseen): typeof cases => [
+      [{ ...REMARK, required: true }, unseen, "required"],
+      [REMARK, unseen, null],
+      [{ ...SHOWN, required: true }, unseen, "required"],
+      [{ ...SHOWN, required: false }, unseen, null],
+    ]),
+    ...["Claims\u200b 1", "\u{1f469}\u200d\u{1f52c}", "5", "–"].map((seen): (typeof cases)[number] => [
+      { ...REMARK, required: true },
+      seen,
+      null,
+    ]),
     [SHOWN, "2024-09-12", null],
     [SHOWN, "2024-02-30", "invalid"],
     [SHOWN, "2024-13-01", "invalid"],
