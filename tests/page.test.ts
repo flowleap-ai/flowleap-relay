@@ -182,6 +182,17 @@ for (const engine of [chromium, webkit, firefox])
       assert.equal(set.wire.requests("POST").length, 0)
     })
 
+    test("words that nobody can see do not answer a required question", async (t) => {
+      const set = await setUp(t, note("Claims", { blocks: [question({ ...REMARK, required: true })] }))
+      const page = await open(t, set)
+      const box = page.getByRole("textbox", { name: "Anything we should know" })
+      await box.fill("\u200b \u00ad")
+      await send(page)
+      assert.equal(await page.getByRole("alert").innerText(), "One answer needs a look.")
+      assert.ok((await page.locator("main").innerText()).includes("Please answer this question."))
+      assert.equal(set.wire.requests("POST").length, 0)
+    })
+
     test("each text of the form stays a text", async (t) => {
       const evil = `<img src=x onerror="window.hacked=1"><script>window.hacked=1</script>"'><svg onload=window.hacked=1>`
       const hostile = (record: Question): Question => ({
