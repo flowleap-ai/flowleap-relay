@@ -406,6 +406,15 @@ textarea.field {
   box-shadow: var(--ring);
   color: var(--ink);
 }
+.ask {
+  outline: none;
+}
+.acts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
 .small {
   margin-top: 12px;
   color: var(--quiet);

@@ -1,7 +1,7 @@
 // The page of the person: it opens the form with the secret of the link, takes the answers and sends them encrypted. The secret and the
 // answers are only in the memory of this page. PROTOCOL.md, "The rules for the page", says what it must do.
 import { digest, fromBase64url, linkToken, type Notice, openForm, openNotice, type OpenedForm, readLinkAddress } from "../crypto/index.ts"
-import { type FormContent, questionsIn } from "../form/index.ts"
+import { type FormContent, problemOf, questionsIn } from "../form/index.ts"
 import { type Calls, callsOf, type LinkView, pause, Refused, untilAnswered } from "./calls.ts"
 import { button, el } from "./dom.ts"
 import { type Field, fieldOf } from "./questions.ts"
@@ -12,7 +12,7 @@ import { browserLanguage, dateAndTime, lastDay, speak, words } from "./words.ts"
 type Link = { formId: string; secret: string; linkId: string; calls: Calls }
 
 /** Answers that the relay did not take. The person must hear it in each state that follows, and must not lose them. */
-type Unsent = { content: FormContent; kept: HTMLElement | null /** Show the form again, as it was. */; back: () => void }
+type Unsent = { content: FormContent; kept: HTMLElement /** Show the form again, as it was. */; back: () => void }
 
 /** A relay can say "open" and then refuse the form, once for each change. More often is a fault of the relay. */
 const LOOKS = 3
@@ -57,7 +57,7 @@ async function look(link: Link, unsent?: Unsent): Promise<void> {
 function say(unsent: Unsent | undefined, title: string, lines: string[], again?: () => void): void {
   const said = unsent ? [words.notSent, ...lines] : lines
   showMessage({ letterhead: unsent?.content.letterhead, title, lines: said, again, below: unsent?.kept })
-  warnBeforeLeaving(Boolean(unsent?.kept))
+  warnBeforeLeaving(Boolean(unsent))
 }
 
 /** Load until the relay answers, and say so when there is no connection. */
@@ -122,9 +122,9 @@ function showOpen(link: Link, view: LinkView & { state: "open" }, { firmPublicKe
   show(...page)
   changed()
 
+  /** Words that nobody can see are no answer, as for a question that must have one. */
   function isGiven(field: Field): boolean {
-    const value = field.value()
-    return Array.isArray(value) ? value.length > 0 : Boolean(value?.trim())
+    return problemOf({ ...field.question, required: true }, field.value()) !== "required"
   }
 
   function changed(): void {
@@ -132,6 +132,8 @@ function showOpen(link: Link, view: LinkView & { state: "open" }, { firmPublicKe
     count.textContent = required ? words.given(given, required) : ""
     warnBeforeLeaving(fields.some(isGiven))
     problems.textContent = ""
+    // The count of the question below the form is old now.
+    if (!form.disabled && !send.isConnected) end.replaceChildren(...atRest)
   }
 
   function draftOf(): Draft {
@@ -143,12 +145,40 @@ function showOpen(link: Link, view: LinkView & { state: "open" }, { firmPublicKe
     return draft
   }
 
-  async function sendAnswers(): Promise<void> {
+  /** Nobody can change an answer that is sent, so the person says that the questions without one stay so. */
+  function ask(empty: Field[]): void {
+    const back = () => {
+      end.replaceChildren(...atRest)
+      empty[0]!.focus()
+    }
+    const node = el(
+      "div",
+      { class: "ask", role: "group", tabindex: "-1", "aria-labelledby": "ask-count ask-final" },
+      el("p", { class: "stage", id: "ask-count" }, words.unanswered(empty.length)),
+      el("p", { id: "ask-final" }, words.final),
+      el(
+        "div",
+        { class: "acts" },
+        button("send", words.goBack, back),
+        button("again", words.sendAnyway, () => void sendAnswers(true)),
+      ),
+    )
+    end.replaceChildren(node)
+    node.focus()
+  }
+
+  async function sendAnswers(anyway = false): Promise<void> {
     const wrong = fields.filter((field) => field.check())
     if (wrong.length) {
       problems.textContent = words.problems(wrong.length)
       return wrong[0]!.focus()
     }
+    const empty = fields.filter((field) => !isGiven(field))
+    if (empty.length && empty.length === fields.length) {
+      problems.textContent = words.noAnswer
+      return empty[0]!.focus()
+    }
+    if (empty.length && !anyway) return ask(empty)
     const cancel = new AbortController()
     const cancelled = new Promise<never>((_, fail) => cancel.signal.addEventListener("abort", fail))
     const state = sendingState(() => cancel.abort())

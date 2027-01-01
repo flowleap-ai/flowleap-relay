@@ -31,8 +31,7 @@ export function showMessage(input: {
 }
 
 /** The answers that did not go out, as text. The person can read and copy them, and change nothing. */
-export function keptOf(answers: { label: string; text: string }[]): HTMLElement | null {
-  if (!answers.length) return null
+export function keptOf(answers: { label: string; text: string }[]): HTMLElement {
   return el(
     "section",
     { class: "kept" },

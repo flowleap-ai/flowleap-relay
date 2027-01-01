@@ -542,7 +542,7 @@ for (const engine of [chromium, webkit, firefox])
       const set = await setUp(t, full({ blocks: [question(REMARK), question(POWER)] }))
       const page = await open(t, set)
       await title(page, "Claims")
-      await page.getByRole("textbox").fill("my words")
+      await page.locator("textarea").fill("my words")
       await page.getByLabel("Please upload the signed power").setInputFiles(PDF)
       await page.getByText(PDF.name).waitFor()
       const refuseOnce = (path: string, status: number, body: string, headers = {}) =>
@@ -602,7 +602,90 @@ for (const engine of [chromium, webkit, firefox])
       await title(page, "Thank you")
     })
 
-    test("a form with no required question, no person and no file can be sent empty", async (t) => {
+    test("a form with no answer at all does not leave the page", async (t) => {
+      const set = await setUp(t, full({ blocks: [question(REMARK), question({ ...POWER, required: false })] }))
+      const page = await open(t, set)
+      await send(page)
+      await page.getByText("There is no answer yet. Please answer at least one question.").waitFor()
+      await page.getByRole("textbox", { name: "Anything we should know" }).fill("Nothing")
+      await send(page)
+      await page.getByRole("button", { name: "Send anyway" }).click()
+      await title(page, "Thank you")
+      assert.deepEqual((await answerOf(set)).values, { remark: "Nothing", power: null })
+    })
+
+    test("the page asks before it sends a form with a question that has no answer", async (t) => {
+      const set = await setUp(t, full({ blocks: [question(REMARK), question(SHOWN)] }))
+      const page = await open(t, set)
+      await page.getByRole("textbox", { name: "Anything we should know" }).fill("Nothing")
+      await send(page)
+      await page.getByText("1 question has no answer.").waitFor()
+      await page.getByRole("button", { name: "Go back" }).click()
+      await page.getByLabel("When was the gripper first shown").fill("2024-09-12")
+      await send(page)
+      await title(page, "Thank you")
+      assert.deepEqual((await answerOf(set)).values, { remark: "Nothing", shown: "2024-09-12" })
+    })
+
+    test("an answer with words that nobody can see is no answer, also in a question that needs none", async (t) => {
+      const set = await setUp(t, full({ blocks: [question(REMARK)] }))
+      const page = await open(t, set)
+      await page.getByRole("textbox", { name: "Anything we should know" }).fill("\u200b \u00ad")
+      await send(page)
+      assert.equal(await page.getByRole("alert").innerText(), "There is no answer yet. Please answer at least one question.")
+      assert.equal(await page.evaluate(() => document.activeElement!.tagName), "TEXTAREA")
+      assert.equal(set.wire.requests("POST").length, 0)
+    })
+
+    test("the page names the missing answers after the required ones, on a phone in each language", async (t) => {
+      const cases = [
+        [
+          "en",
+          "Send answers",
+          "2 questions have no answer.\nAfter you send, you cannot change your answers.\nGo back\nSend anyway",
+          "1 question has no answer.",
+        ],
+        [
+          "de",
+          "Antworten senden",
+          "2 Fragen haben keine Antwort.\nNach dem Senden können Sie Ihre Antworten nicht mehr ändern.\nZurück\nTrotzdem senden",
+          "1 Frage hat keine Antwort.",
+        ],
+        [
+          "fr",
+          "Envoyer les réponses",
+          "2 questions sont sans réponse.\nAprès l’envoi, vous ne pourrez plus modifier vos réponses.\nRevenir\nEnvoyer quand même",
+          "1 question est sans réponse.",
+        ],
+      ] as const
+      for (const [language, label, words, one] of cases) {
+        const blocks = [question({ ...REMARK, required: true }), question(SHOWN), question({ ...POWER, required: false })]
+        const set = await setUp(t, full({ language, blocks }))
+        const page = await open(t, set, 0, { viewport: { width: 320, height: 640 } })
+        const ask = page
+          .getByRole("group")
+          .filter({ hasText: words.split("\n")[0]! })
+          .last()
+        const act = page.getByRole("button", { name: label })
+        await act.click()
+        assert.equal(await ask.count(), 0)
+        await page.locator("textarea").fill("x")
+        await act.click()
+        assert.equal((await ask.innerText()).replaceAll(/\n+/g, "\n"), words)
+        assert.ok(await ask.evaluate((node) => node === document.activeElement))
+        assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth))
+        // A change makes the count old, so the page asks again.
+        await page.locator("textarea").fill("y")
+        await act.waitFor()
+        assert.equal(await ask.count(), 0)
+        await page.locator("input[type=date]").fill("2024-09-12")
+        await act.click()
+        await page.getByText(one).waitFor()
+        assert.equal(set.wire.requests("POST").length, 0)
+      }
+    })
+
+    test("a form with no required question, no person and no file can be sent with one answer", async (t) => {
       const logo = { type: "image/png" as const, data: toBase64url(pngHead(10, 10)) }
       const set = await setUp(
         t,
@@ -617,9 +700,11 @@ for (const engine of [chromium, webkit, firefox])
       assert.doesNotMatch(await page.locator("main").innerText(), /from |required answers/)
       // The picture has only a head, so it is no picture.
       await page.locator("header img").waitFor({ state: "detached" })
+      await page.getByRole("textbox", { name: "Anything we should know" }).fill("Nothing")
       await send(page)
+      await page.getByRole("button", { name: "Send anyway" }).click()
       await title(page, "Thank you")
-      assert.deepEqual(await answerOf(set), { values: { remark: null, power: null }, files: [] })
+      assert.deepEqual(await answerOf(set), { values: { remark: "Nothing", power: null }, files: [] })
     })
 
     test("the longest words fit at each width, also for a large zoom, and a finger finds each target", async (t) => {
@@ -826,6 +911,16 @@ for (const engine of [chromium, webkit, firefox])
       await page.getByRole("checkbox", { name: "Keep claims" }).press("Space")
       await page.getByRole("checkbox", { name: "Call me first" }).press("Space")
       await page.getByRole("button", { name: "Send answers" }).press("Enter")
+      await page.getByText("1 question has no answer.").waitFor()
+      // The focus is on the question of the page, so the next stops are its two buttons. Safari on a Mac goes to a button only with Option.
+      const nextStop = engine === webkit && process.platform === "darwin" ? "Alt+Tab" : "Tab"
+      await page.keyboard.press(nextStop)
+      await page.keyboard.press("Enter")
+      assert.equal(await page.evaluate(() => (document.activeElement as HTMLInputElement).type), "radio")
+      await page.getByRole("button", { name: "Send answers" }).press("Enter")
+      await page.keyboard.press(nextStop)
+      await page.keyboard.press(nextStop)
+      await page.keyboard.press("Enter")
       await title(page, "Thank you")
       assert.ok(await page.evaluate(() => document.activeElement!.tagName === "H1"))
       assert.deepEqual((await answerOf(set)).values, { claims: null, more: ["a", "c"] })
@@ -887,18 +982,22 @@ for (const engine of [chromium, webkit, firefox])
       assert.equal((await answerOf(set)).values.remark, "FIRST")
     })
 
-    test("a refusal of an empty answer keeps nothing, names nobody and does not hold the person", async (t) => {
+    test("a refusal of a form with no person names nobody, and the answers stay", async (t) => {
       const set = await setUp(t, full({ from: "", blocks: [question(REMARK)] }))
       const page = await open(t, set)
       await title(page, "Claims")
       await new Person(set.relay.url, set.sent, 0).answer({})
+      // Nothing is lost yet, so the browser does not hold the person. Not with isWarned: it closes the tab, and the count of the code that ran goes with it.
+      const isFree = () => page.evaluate(() => dispatchEvent(new Event("beforeunload", { cancelable: true })))
+      assert.ok(await isFree())
+      await page.getByRole("textbox", { name: "Anything we should know" }).fill("Nothing")
       await send(page)
       await title(page, "This form was already answered")
       const words = await page.locator("main").innerText()
       assert.match(words, /Your own answers were not sent/)
-      assert.doesNotMatch(words, /You can copy|write to/)
-      // Not with isWarned: it closes the tab, and the count of the code that ran goes with it.
-      assert.ok(await page.evaluate(() => dispatchEvent(new Event("beforeunload", { cancelable: true }))))
+      assert.match(words, /You can copy/)
+      assert.doesNotMatch(words, /write to/)
+      assert.ok(!(await isFree()))
     })
 
     test("a word of success needs the reply of the relay itself", async (t) => {
@@ -911,10 +1010,11 @@ for (const engine of [chromium, webkit, firefox])
         const json = strange[asked++]
         return json ? route.fulfill({ json }) : route.continue()
       })
+      await page.getByRole("textbox", { name: "Anything we should know" }).fill("Nothing")
       await send(page)
       await title(page, "Thank you")
       assert.equal(asked, 3)
-      assert.deepEqual((await answerOf(set)).values, { remark: null })
+      assert.deepEqual((await answerOf(set)).values, { remark: "Nothing" })
     })
 
     test("a file shows at once, and the sending waits until it is read", async (t) => {
