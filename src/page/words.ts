@@ -31,6 +31,11 @@ type Words = {
   noRoom: string
   unreadable: Named
   problems: (count: number) => string
+  noAnswer: string
+  unanswered: (count: number) => string
+  final: string
+  goBack: string
+  sendAnyway: string
   given: (given: number, all: number) => string
   stays: string
   onlyFirm: Named
@@ -89,6 +94,11 @@ const ALL: Record<Language, Words> = {
     tooLargeHere: "A file is too large for this service. Please send a smaller one.",
     noRoom: "The service has no room for these files at the moment. Please send fewer files, or try again later.",
     unreadable: (name) => `${name} is empty or cannot be read. Please choose it again.`,
+    noAnswer: "There is no answer yet. Please answer at least one question.",
+    unanswered: (count) => (count === 1 ? "1 question has no answer." : `${count} questions have no answer.`),
+    final: "After you send, you cannot change your answers.",
+    goBack: "Go back",
+    sendAnyway: "Send anyway",
     problems: (count) => (count === 1 ? "One answer needs a look." : `${count} answers need a look.`),
     given: (given, all) => `${given} of ${all} required answers given.`,
     stays: "Your answers stay on this device until you press “Send answers”. After that you cannot change them.",
@@ -148,6 +158,11 @@ const ALL: Record<Language, Words> = {
     noRoom:
       "Der Dienst hat zurzeit keinen Platz für diese Dateien. Bitte senden Sie weniger Dateien, oder versuchen Sie es später noch einmal.",
     unreadable: (name) => `${name} ist leer oder nicht lesbar. Bitte wählen Sie die Datei noch einmal aus.`,
+    noAnswer: "Es gibt noch keine Antwort. Bitte beantworten Sie mindestens eine Frage.",
+    unanswered: (count) => (count === 1 ? "1 Frage hat keine Antwort." : `${count} Fragen haben keine Antwort.`),
+    final: "Nach dem Senden können Sie Ihre Antworten nicht mehr ändern.",
+    goBack: "Zurück",
+    sendAnyway: "Trotzdem senden",
     problems: (count) => (count === 1 ? "Bitte prüfen Sie eine Antwort." : `Bitte prüfen Sie ${count} Antworten.`),
     given: (given, all) => `${given} von ${all} Pflichtfragen beantwortet.`,
     stays: "Ihre Antworten bleiben auf diesem Gerät, bis Sie auf „Antworten senden“ drücken. Danach können Sie sie nicht mehr ändern.",
@@ -210,6 +225,11 @@ const ALL: Record<Language, Words> = {
     tooLargeHere: "Un fichier est trop volumineux pour ce service. Veuillez en envoyer un plus petit.",
     noRoom: "Le service n’a pas assez de place pour ces fichiers en ce moment. Veuillez envoyer moins de fichiers, ou réessayer plus tard.",
     unreadable: (name) => `${name} est vide ou illisible. Veuillez choisir le fichier de nouveau.`,
+    noAnswer: "Il n’y a pas encore de réponse. Veuillez répondre à au moins une question.",
+    unanswered: (count) => (count === 1 ? "1 question est sans réponse." : `${count} questions sont sans réponse.`),
+    final: "Après l’envoi, vous ne pourrez plus modifier vos réponses.",
+    goBack: "Revenir",
+    sendAnyway: "Envoyer quand même",
     problems: (count) => (count === 1 ? "Veuillez vérifier une réponse." : `Veuillez vérifier ${count} réponses.`),
     given: (given, all) => `Réponses obligatoires données : ${given} sur ${all}.`,
     stays:
