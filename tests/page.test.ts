@@ -912,13 +912,14 @@ for (const engine of [chromium, webkit, firefox])
       await page.getByRole("checkbox", { name: "Call me first" }).press("Space")
       await page.getByRole("button", { name: "Send answers" }).press("Enter")
       await page.getByText("1 question has no answer.").waitFor()
-      // The focus is on the question of the page, so the next stops are its two buttons.
-      await page.keyboard.press("Tab")
+      // The focus is on the question of the page, so the next stops are its two buttons. Safari on a Mac goes to a button only with Option.
+      const nextStop = engine === webkit && process.platform === "darwin" ? "Alt+Tab" : "Tab"
+      await page.keyboard.press(nextStop)
       await page.keyboard.press("Enter")
       assert.equal(await page.evaluate(() => (document.activeElement as HTMLInputElement).type), "radio")
       await page.getByRole("button", { name: "Send answers" }).press("Enter")
-      await page.keyboard.press("Tab")
-      await page.keyboard.press("Tab")
+      await page.keyboard.press(nextStop)
+      await page.keyboard.press(nextStop)
       await page.keyboard.press("Enter")
       await title(page, "Thank you")
       assert.ok(await page.evaluate(() => document.activeElement!.tagName === "H1"))
